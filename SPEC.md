@@ -5,7 +5,7 @@
 > **Binary:** `dude`
 > **License:** Creative Commons CC0 1.0
 > **Target OS:** Linux (primary), macOS / Windows (best-effort via stdlib fallback)
-> **Go version:** ≥ 1.23
+> **Go version:** ≥ 1.26 (per Go's support window as of 2026-05-26; older `go.mod` may install via `toolchain` directive)
 
 ## 1. Overview
 
@@ -167,7 +167,7 @@ Diagnostics
   -q, --quiet               Suppress progress UI                            [P2]
       --progress=auto|always|never   Progress UI mode                       [P2]
       --version
-  -v, --verbose             Per-error logging on stderr                     [P1]
+      --verbose             Per-error logging on stderr (no shorthand: -v is --version)  [P1]
 ```
 
 Before Phase 4, `--walker=auto` selects `stdlib`.
@@ -699,7 +699,7 @@ Tree shape:
 | `-L` broken symlink | Error message printed (per `du -L`); counted; contributes 0 bytes. |
 | `-x` directory cross-device | Subdir silently skipped. |
 | Stalled NFS | One worker blocks in-syscall; other workers continue. Second SIGINT exits 130. Documented limitation. |
-| Other walk error | Counted; footer reports `· N other errors (use -v)`. |
+| Other walk error | Counted; footer reports `· N other errors (use --verbose)`. |
 | Output write `EPIPE` | Exit 0 (matches `du`). |
 | Output write other | Exit 3. |
 
@@ -825,6 +825,9 @@ Each phase ends with: passing tests, updated docs, working binary, `CHANGELOG.md
 
 ## 16. Changelog
 
+- **v3.2.1:** Tactical scaffolding decisions (no design changes).
+  - Go floor bumped from 1.23 to 1.26 to match Go's current support window (1.23 is past security support as of 2026-05-26).
+  - Phase 1 `--verbose` is now long-only (no `-v` shorthand). Reason: Cobra auto-binds `-v` to `--version`; we kept `-v` on `--version` for ergonomic consistency with `dude --version`.
 - **v3.2:** Address codex v3.1 review.
   - **Universal leaf dedup:** every accounted non-directory inode (regular file, symlink, special) enters the dedup map. Previously only regular files and `-L` targets did, leaving hardlinked symlinks/specials double-counted (§ 3.2, § 6.4).
   - **Phase A initializes `OwnBytes = SelfBytes`** at `DirNode` creation. Previously self-bytes were never added to the rollup (§ 6.5).
