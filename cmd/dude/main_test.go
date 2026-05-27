@@ -438,5 +438,107 @@ func TestShallowFlagCollapsesTotalToOwnBytes(t *testing.T) {
 	}
 }
 
+func TestExcludeInvalidPatternExitsOne(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{"--exclude=[unclosed", dir}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Errorf("exit code = %d; want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "invalid --exclude") {
+		t.Errorf("stderr missing 'invalid --exclude'; got: %q", stderr.String())
+	}
+}
+
+func TestExcludeFiltersByBasename(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"keep.go", "drop.tmp", "also.tmp"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) string {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		if code := execute(args, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+			t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+		}
+		return stdout.String()
+	}
+	out := run("--json", "--bytes", "--exclude=*.tmp", dir)
+	if strings.Contains(out, "drop.tmp") || strings.Contains(out, "also.tmp") {
+		t.Errorf("--exclude=*.tmp leaked .tmp files into output:\n%s", out)
+	}
+	if !strings.Contains(out, "keep.go") {
+		t.Errorf("--exclude=*.tmp dropped keep.go:\n%s", out)
+	}
+}
+
+func TestExcludeFiltersDirectoryPath(t *testing.T) {
+	dir := t.TempDir()
+	// Create build/cache/x and src/main.go. --exclude=build/cache/*
+	// should drop the leaf in build/cache but keep src.
+	if err := os.MkdirAll(filepath.Join(dir, "build", "cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "build", "cache", "x"), []byte("c"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src", "main.go"), []byte("s"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--json", "--bytes", "--exclude=build/cache/*", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if strings.Contains(out, "build/cache/x") {
+		t.Errorf("path-anchored --exclude failed to drop build/cache/x:\n%s", out)
+	}
+	if !strings.Contains(out, "src") {
+		t.Errorf("--exclude=build/cache/* shouldn't drop src:\n%s", out)
+	}
+}
+
+func TestExcludeDoubleStarDropsSubtree(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"a/.git/config", "a/.git/objects/x", "a/keep"} {
+		full := filepath.Join(dir, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--json", "--bytes", "--exclude=**/.git/**", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if strings.Contains(out, ".git") {
+		t.Errorf("--exclude=**/.git/** left .git contents in output:\n%s", out)
+	}
+	// Verify `keep` is still accounted (the dir `a/` rolls up to 1 file,
+	// since .git was excluded and `keep` is the only surviving leaf).
+	var doc struct {
+		Totals struct {
+			Files int64 `json:"files"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Totals.Files != 1 {
+		t.Errorf("Totals.Files=%d; want 1 (keep only — .git excluded)\nout:\n%s", doc.Totals.Files, out)
+	}
+}
+
 // Compile-time check that the test helpers are unexported but reachable.
 var _ io.Writer = (*failWriter)(nil)

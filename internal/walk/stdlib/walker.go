@@ -157,13 +157,23 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 				w.classifyMetadataErr(childPath, lerr, &runningErrs)
 				continue
 			}
+			// PHASE_2.md § 4.2.4 step 3: --exclude check (after Lstat,
+			// before kind-specific accounting/queuing). Both basename
+			// and root-relative path are tested.
+			if opts.Excludes != nil {
+				childRel := filepath.Join(job.RelPath, de.Name())
+				if opts.Excludes.Match(childRel, de.Name()) {
+					continue
+				}
+			}
 			kind := classifyKind(fi)
 			if kind == model.KindDir {
 				dev, ino, _, rawBlocks, _ := statInfo(fi)
 				pending = append(pending, model.DirJob{
-					Path: childPath,
-					Dev:  dev,
-					Ino:  ino,
+					Path:    childPath,
+					RelPath: filepath.Join(job.RelPath, de.Name()),
+					Dev:     dev,
+					Ino:     ino,
 					// SPEC § 6.3 / types.go: Blocks is disk-mode BYTES,
 					// not raw st_blocks sectors. Convert here so both
 					// root-derived (CLI pre-stat) and walker-derived

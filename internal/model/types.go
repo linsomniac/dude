@@ -127,6 +127,17 @@ type ReducerInput interface {
 // shape. Concrete glob handling lands in Phase 2.
 type Glob string
 
+// ExcludeMatcher is the walker's interface for --exclude glob testing.
+// internal/walk/stdlib.CompiledExclude satisfies it. The CLI compiles
+// patterns once at parse time and passes the compiled matcher into the
+// walker via WalkOptions.Excludes (PHASE_2.md § 4.1 / § 4.3).
+//
+// AIDEV-NOTE: defined here so internal/model carries no doublestar
+// dependency — the matcher's concrete implementation lives in stdlib.
+type ExcludeMatcher interface {
+	Match(relPath, basename string) bool
+}
+
 // WalkOptions configures a Walker invocation (SPEC § 6.3).
 //
 // AIDEV-NOTE: CountLinks intentionally lives on the reducer (not here) — it's
@@ -137,15 +148,22 @@ type WalkOptions struct {
 	FollowSymlinks bool // -L
 	OneFS          bool // -x
 	Exclude        []Glob
-	ApparentSize   bool
+	// Excludes is the compiled --exclude matcher. nil = no exclusion.
+	Excludes     ExcludeMatcher
+	ApparentSize bool
 }
 
 // DirJob is a unit of work on the coordinator queue: one directory to open,
 // enumerate, and emit. (SPEC § 8.)
 type DirJob struct {
 	Path string
-	Dev  uint64
-	Ino  uint64
+	// RelPath is this directory's path relative to the root operand. Used
+	// solely for --exclude pattern matching (PHASE_2.md § 4.2.1). Empty
+	// for the root operand itself; for descendants, set at push time as
+	// filepath.Join(parent.RelPath, childName).
+	RelPath string
+	Dev     uint64
+	Ino     uint64
 	// Blocks is pre-statted from the parent's enumeration; used if our own
 	// readdir fails so the dir's row still has a self-bytes value.
 	Blocks  int64

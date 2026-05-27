@@ -37,6 +37,7 @@ type runOpts struct {
 	sortKey      string
 	reverse      bool
 	shallow      bool
+	exclude      []string
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -121,6 +122,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().StringVar(&rootOpts.sortKey, "sort", "size", "Sort key: size|name|count")
 	rootCmd.Flags().BoolVarP(&rootOpts.reverse, "reverse", "r", false, "Reverse primary sort order")
 	rootCmd.Flags().BoolVar(&rootOpts.shallow, "shallow", false, "Don't roll up subdirectories")
+	rootCmd.Flags().StringArrayVar(&rootOpts.exclude, "exclude", nil, "Glob pattern; repeatable")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -140,6 +142,11 @@ func runDude(args []string, out outputs) error {
 		return &exitCodeError{code: 1, err: fmt.Errorf("--workers must be >= 1; got %d", rootOpts.workers)}
 	}
 	sortOpts, err := render.ParseSortOpts(rootOpts.sortKey, rootOpts.reverse)
+	if err != nil {
+		_, _ = fmt.Fprintln(out.stderr, err.Error())
+		return &exitCodeError{code: 1, err: err}
+	}
+	excludes, err := stdlib.CompileExclude(rootOpts.exclude)
 	if err != nil {
 		_, _ = fmt.Fprintln(out.stderr, err.Error())
 		return &exitCodeError{code: 1, err: err}
@@ -168,6 +175,15 @@ func runDude(args []string, out outputs) error {
 	walkOpts := model.WalkOptions{
 		Workers:      rootOpts.workers,
 		ApparentSize: rootOpts.apparentSize,
+	}
+	// CompileExclude returns a typed nil *CompiledExclude when the
+	// pattern list is empty; assigning it to an ExcludeMatcher
+	// interface would produce a non-nil interface that the walker
+	// would still dispatch to (Match's nil receiver guard handles it).
+	// Be explicit: leave Excludes as a nil interface when there's no
+	// matcher, so `opts.Excludes != nil` short-circuits cleanly.
+	if excludes != nil {
+		walkOpts.Excludes = excludes
 	}
 	startedAt := time.Now()
 
