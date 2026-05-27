@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -1066,6 +1067,11 @@ func TestWalkerExcludeOrderingAfterLstat(t *testing.T) {
 // Lstat returns a different Dev than the root is silently dropped (no
 // DirJob pushed). Non-directory entries with mismatched Dev are still
 // accounted. (PHASE_2.md § 4.2.2 / SPEC § 3.6 / § 10.)
+//
+// Also asserts:
+//   - No verbose log is fired for the dropped subdir (SPEC § 10 silent).
+//   - The exclude matcher never sees the foreign dir (proves -x runs
+//     BEFORE --exclude per § 4.2.4 ordering).
 func TestWalker_OneFS_SkipsCrossDevDir(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	parent := "/parent"
@@ -1084,14 +1090,18 @@ func TestWalker_OneFS_SkipsCrossDevDir(t *testing.T) {
 			"/parent/foreign":   makeFakeDir("foreign", 4096, 2, 200),
 			"/parent/crossfile": makeFakeFile("crossfile", 50, 1, 2, 300),
 		},
-		// Subdir "ok" enumerates to nothing — needed because the walker
-		// will push it.
-		// Note: foreign should NEVER be enumerated (dropped by -x).
 	}
 	f.dirContents["/parent/ok"] = nil
+	matcher := &fakeMatcher{} // never excludes anything; tracks calls
+	var verboseCalls []string
 	w := newWalkerWithSource(f)
+	w.SetVerboseLogger(func(p string, _ error) { verboseCalls = append(verboseCalls, p) })
 	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
-	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, OneFS: true}, root)
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{
+		Workers:  1,
+		OneFS:    true,
+		Excludes: matcher,
+	}, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1126,9 +1136,99 @@ func TestWalker_OneFS_SkipsCrossDevDir(t *testing.T) {
 	if !sawCrossfile {
 		t.Errorf("-x dropped crossfile (a non-directory cross-fs entry); only directories should be dropped")
 	}
-	// Silent skip: no error counters bumped.
+	// Silent skip: no error counters bumped, no verbose log.
 	if parentBatch.Errs.PermDenied != 0 || parentBatch.Errs.NotFound != 0 || parentBatch.Errs.Other != 0 {
 		t.Errorf("-x bumped error counters: %+v; want zero (SPEC § 10 silent skip)", parentBatch.Errs)
+	}
+	for _, p := range verboseCalls {
+		if strings.Contains(p, "foreign") {
+			t.Errorf("-x fired verbose log for cross-fs dir %q (SPEC § 10 silent skip)", p)
+		}
+	}
+	// Ordering: -x runs BEFORE --exclude, so the matcher never sees the
+	// foreign entry. matcher.calls should NOT contain "foreign".
+	for _, n := range matcher.calls {
+		if n == "foreign" {
+			t.Errorf("--exclude matcher saw foreign; -x must short-circuit first (PHASE_2.md § 4.2.4)")
+		}
+	}
+}
+
+// TestWalker_OneFS_PerRootIsolation: two WalkRoot calls on the same
+// Walker with different root devices. Foreign subdirs in each are
+// silently dropped against THAT walk's rootDev — confirming rootDev is
+// per-WalkRoot, not cached on the Walker (SPEC § 3.6 "per-root").
+func TestWalker_OneFS_PerRootIsolation(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	// Build two parents on different Devs; each contains a same-dev
+	// "keep" subdir and a foreign-dev "foreign" subdir.
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			"/a": {
+				{name: "keepA", mode: fs.ModeDir | 0o755},
+				{name: "foreignA", mode: fs.ModeDir | 0o755},
+			},
+			"/a/keepA":    nil,
+			"/a/foreignA": nil,
+			"/b": {
+				{name: "keepB", mode: fs.ModeDir | 0o755},
+				{name: "foreignB", mode: fs.ModeDir | 0o755},
+			},
+			"/b/keepB":    nil,
+			"/b/foreignB": nil,
+		},
+		lstatFor: map[string]fs.FileInfo{
+			// Root /a: dev=10. keepA matches; foreignA is dev=20.
+			"/a/keepA":    makeFakeDir("keepA", 4096, 10, 101),
+			"/a/foreignA": makeFakeDir("foreignA", 4096, 20, 102),
+			// Root /b: dev=20. keepB matches; foreignB is dev=10.
+			// NB: foreignB's dev (10) IS /a's rootDev — proves we use
+			// the CURRENT walk's rootDev, not the previous one.
+			"/b/keepB":    makeFakeDir("keepB", 4096, 20, 201),
+			"/b/foreignB": makeFakeDir("foreignB", 4096, 10, 202),
+		},
+	}
+	w := newWalkerWithSource(f)
+	// First walk: root /a, dev=10. Expect foreignA dropped, keepA survives.
+	rootA := model.RootSpec{Path: "/a", Idx: 0, Dev: 10, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batchesA, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, OneFS: true}, rootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range batchesA {
+		if strings.Contains(b.DirPath, "foreignA") {
+			t.Errorf("first walk enumerated foreignA (dev=20 vs rootDev=10)")
+		}
+	}
+	// Second walk: root /b, dev=20. foreignB has dev=10 which matched
+	// /a's rootDev — but the walker must compare against /b's rootDev now.
+	rootB := model.RootSpec{Path: "/b", Idx: 0, Dev: 20, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batchesB, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, OneFS: true}, rootB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range batchesB {
+		if strings.Contains(b.DirPath, "foreignB") {
+			t.Errorf("second walk enumerated foreignB (dev=10 vs rootDev=20)")
+		}
+	}
+	// Sanity: each walk produced its keep subdir's batch.
+	var sawKeepA, sawKeepB bool
+	for _, b := range batchesA {
+		if b.DirPath == "/a/keepA" {
+			sawKeepA = true
+		}
+	}
+	for _, b := range batchesB {
+		if b.DirPath == "/b/keepB" {
+			sawKeepB = true
+		}
+	}
+	if !sawKeepA {
+		t.Errorf("first walk dropped keepA (same-dev should survive)")
+	}
+	if !sawKeepB {
+		t.Errorf("second walk dropped keepB (same-dev should survive)")
 	}
 }
 
