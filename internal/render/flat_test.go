@@ -223,6 +223,80 @@ func TestFlatHeaderAndDivider(t *testing.T) {
 	}
 }
 
+// TestFlatBarsHeader: --bars adds the BAR column to the header.
+func TestFlatBarsHeader(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false},
+	}
+	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	var buf bytes.Buffer
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}, Bars: true}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(buf.String(), "\n")
+	if lines[0] != "SIZE  BAR     PATH" {
+		t.Errorf("header with --bars = %q; want \"SIZE  BAR     PATH\"", lines[0])
+	}
+}
+
+// TestFlatBarsRows: child rows include a 6-glyph bar between SIZE and PATH.
+func TestFlatBarsRows(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{
+			DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false,
+			Entries: []model.Entry{
+				{Name: "big", Kind: model.KindFile, Dev: 1, Ino: 1, Bytes: 1000},
+				{Name: "med", Kind: model.KindFile, Dev: 1, Ino: 2, Bytes: 500},
+				{Name: "small", Kind: model.KindFile, Dev: 1, Ino: 3, Bytes: 100},
+				{Name: "zero", Kind: model.KindFile, Dev: 1, Ino: 4, Bytes: 0},
+			},
+		},
+	}
+	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	var buf bytes.Buffer
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}, Bars: true}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	// Largest row "big" (1000) should render as all-full.
+	if !strings.Contains(out, "██████  /r/big") {
+		t.Errorf("big row missing all-full bar; got:\n%s", out)
+	}
+	// Zero-byte row should render as all-light.
+	if !strings.Contains(out, "░░░░░░  /r/zero") {
+		t.Errorf("zero row missing all-light bar; got:\n%s", out)
+	}
+	// Mid-size row (500/1000 → 3 full / 3 light).
+	if !strings.Contains(out, "███░░░  /r/med") {
+		t.Errorf("med row missing half-bar; got:\n%s", out)
+	}
+}
+
+// TestFlatBarsNonDirRoot: a leaf-as-operand renders a full bar when Bytes>0.
+func TestFlatBarsNonDirRoot(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "f.txt", Spec: model.RootSpec{
+			Path: "/f.txt", Idx: 0, Dev: 1, Ino: 500, Blocks: 1024, Size: 500, Kind: model.KindFile,
+		}},
+	}
+	batches := []model.ReducerInput{model.RootEntry{Spec: roots[0].Spec}}
+	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	var buf bytes.Buffer
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}, Bars: true}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "██████  /f.txt") {
+		t.Errorf("non-dir root missing full bar; got:\n%s", out)
+	}
+}
+
 func TestFlatNonDirRoot(t *testing.T) {
 	roots := []reduce.RootDescriptor{
 		{Operand: "f.txt", Spec: model.RootSpec{

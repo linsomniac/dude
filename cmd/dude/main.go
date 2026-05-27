@@ -45,6 +45,7 @@ type runOpts struct {
 	color          string
 	quiet          bool
 	progress       string
+	bars           bool
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -136,6 +137,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().StringVar(&rootOpts.color, "color", "auto", "Color mode: auto|always|never")
 	rootCmd.Flags().BoolVarP(&rootOpts.quiet, "quiet", "q", false, "Suppress progress UI")
 	rootCmd.Flags().StringVar(&rootOpts.progress, "progress", "auto", "Progress mode: auto|always|never")
+	rootCmd.Flags().BoolVar(&rootOpts.bars, "bars", false, "Inline size bars")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -374,6 +376,7 @@ func renderResult(w io.Writer, result *reduce.Result, operands []string, sortOpt
 		Sort:        sortOpts,
 		Color:       colorMode,
 		StdoutIsTTY: render.StdoutIsTerminal(),
+		Bars:        rootOpts.bars,
 	}, startedAt)
 }
 

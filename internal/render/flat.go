@@ -30,6 +30,10 @@ type FlatOpts struct {
 	// Effective output is gated by StdoutIsTTY under ColorAuto.
 	Color       ColorMode
 	StdoutIsTTY bool
+	// Bars enables the inline size-bar column between SIZE and PATH
+	// (PHASE_3.md § 4.4). Scaled per-section to the largest row in
+	// that section's displayed rows (after sort + --top truncation).
+	Bars bool
 }
 
 // Flat writes the canonical flat-mode output to w (SPEC § 9.1).
@@ -54,9 +58,19 @@ func Flat(w io.Writer, result *reduce.Result, opts FlatOpts, startedAt time.Time
 	// § 9 verification snippet). Uses the same cyan-when-active style
 	// as the per-row SIZE column. Passes n=1 to colorize so the
 	// nonzero-only gate admits the header.
-	header := "SIZE  PATH"
+	//
+	// With --bars, the BAR column appears between SIZE and PATH
+	// (PHASE_3.md § 4.4); the literal "BAR" header column is left
+	// uncolored (the SIZE-column-only colorization rule).
+	sizeHeader := "SIZE"
 	if opts.Color.shouldColor(opts.StdoutIsTTY) {
-		header = colorize(true, 1, "SIZE") + "  PATH"
+		sizeHeader = colorize(true, 1, "SIZE")
+	}
+	var header string
+	if opts.Bars {
+		header = sizeHeader + "  BAR     PATH"
+	} else {
+		header = sizeHeader + "  PATH"
 	}
 	if _, err := fmt.Fprintln(w, header); err != nil {
 		return err
@@ -102,8 +116,12 @@ func renderDirSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo,
 	if opts.TopN > 0 && len(rows) > opts.TopN {
 		rows = rows[:opts.TopN]
 	}
+	// Per-section bar scaling: largest displayed row in this section.
+	// Computed AFTER sort + top-N truncation so the visible rows determine
+	// the scale (PHASE_3.md § 4.4).
+	sectionMax := sectionMaxBytes(rows)
 	for _, r := range rows {
-		if err := renderRow(w, r, opts); err != nil {
+		if err := renderRow(w, r, opts, sectionMax); err != nil {
 			return err
 		}
 	}
@@ -114,6 +132,18 @@ func renderDirSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo,
 		}
 	}
 	return nil
+}
+
+// sectionMaxBytes returns the largest Bytes value among rows, or 0 if empty.
+func sectionMaxBytes(rows []Row) int64 {
+	var m int64
+	for _, r := range rows {
+		b := rowBytes(r)
+		if b > m {
+			m = b
+		}
+	}
+	return m
 }
 
 func renderLeafRootSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo, opts FlatOpts, multi bool) error {
@@ -123,12 +153,26 @@ func renderLeafRootSection(w io.Writer, result *reduce.Result, info *reduce.Root
 	if len(info.Node.Leaves) == 0 {
 		// Cancelled before dispatch.
 		size := formatBytes(0, opts)
-		_, err := fmt.Fprintf(w, "%s  %s  (not walked — interrupted)\n", size, info.Spec.Path)
+		barPart := ""
+		if opts.Bars {
+			barPart = LightBar() + "  "
+		}
+		_, err := fmt.Fprintf(w, "%s  %s%s  (not walked — interrupted)\n", size, barPart, info.Spec.Path)
 		return err
 	}
 	leaf := info.Node.Leaves[0]
 	size := formatBytes(leaf.Bytes, opts)
-	if _, err := fmt.Fprintf(w, "%s  %s\n", size, leaf.FullPath); err != nil {
+	barPart := ""
+	if opts.Bars {
+		// A leaf-as-operand row is the only row in its section; render
+		// as full when it has bytes, light when zero.
+		if leaf.Bytes > 0 {
+			barPart = FullBar() + "  "
+		} else {
+			barPart = LightBar() + "  "
+		}
+	}
+	if _, err := fmt.Fprintf(w, "%s  %s%s\n", size, barPart, leaf.FullPath); err != nil {
 		return err
 	}
 	if info.AttributedTo >= 0 && info.AttributedTo < len(result.Roots) {
@@ -140,13 +184,21 @@ func renderLeafRootSection(w io.Writer, result *reduce.Result, info *reduce.Root
 	return nil
 }
 
-func renderRow(w io.Writer, r Row, opts FlatOpts) error {
+func renderRow(w io.Writer, r Row, opts FlatOpts, sectionMax int64) error {
 	switch x := r.(type) {
 	case *model.DirNode:
-		_, err := fmt.Fprintf(w, "%s  %s\n", formatBytes(x.Bytes, opts), x.Path)
+		barPart := ""
+		if opts.Bars {
+			barPart = Bar(x.Bytes, sectionMax) + "  "
+		}
+		_, err := fmt.Fprintf(w, "%s  %s%s\n", formatBytes(x.Bytes, opts), barPart, x.Path)
 		return err
 	case *model.LeafResult:
-		_, err := fmt.Fprintf(w, "%s  %s\n", formatBytes(x.Bytes, opts), x.FullPath)
+		barPart := ""
+		if opts.Bars {
+			barPart = Bar(x.Bytes, sectionMax) + "  "
+		}
+		_, err := fmt.Fprintf(w, "%s  %s%s\n", formatBytes(x.Bytes, opts), barPart, x.FullPath)
 		return err
 	default:
 		return fmt.Errorf("render: unknown row type %T", r)

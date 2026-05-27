@@ -287,6 +287,55 @@ func TestSIDoesNotAffectJSON(t *testing.T) {
 	}
 }
 
+// TestBarsFlagShowsBarColumn verifies --bars produces the BAR header +
+// at least one full-bar glyph.
+func TestBarsFlagShowsBarColumn(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "big"), make([]byte, 1500), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--bars", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "SIZE  BAR     PATH") {
+		t.Errorf("--bars header missing BAR column; got:\n%s", out)
+	}
+	if !strings.Contains(out, "█") {
+		t.Errorf("--bars output missing full-bar glyph; got:\n%s", out)
+	}
+}
+
+// TestBarsDoesNotAffectJSON verifies JSON output is byte-identical with/without --bars.
+func TestBarsDoesNotAffectJSON(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), make([]byte, 1500), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		_ = execute(args, outputs{stdout: &stdout, stderr: &stderr})
+		return stdout.String()
+	}
+	plain := run("--json", dir)
+	withBars := run("--json", "--bars", dir)
+	pStripped, err := render.StripVolatile([]byte(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bStripped, err := render.StripVolatile([]byte(withBars))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pStripped, bStripped) {
+		t.Errorf("--json with --bars differs from --json without:\nplain:\n%s\nbars:\n%s", pStripped, bStripped)
+	}
+}
+
 func TestSortFlagAffectsRowOrder(t *testing.T) {
 	resetFlags()
 	dir := t.TempDir()
