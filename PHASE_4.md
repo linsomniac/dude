@@ -11,7 +11,7 @@
 In scope (Phase 4 must ship all of these):
 
 - **`internal/walk/linux` package** (`//go:build linux`) — a sibling implementation of the `walk.Walker` interface (`internal/walk/walker.go`). Same callback contract as `stdlib.Walker` (SPEC § 6.9 / PHASE_2.md § 4.2.3): `SetPermReporter`, `SetVerboseLogger`, `SetBrokenSymlinkReporter`, `SetCycleReporter`. Same per-job pipeline (SPEC § 6.2 steps 1–6: open → stream → flush at 4096 → final batch → push subdirs). Same error classification (open EACCES → `PermDenied++` + sentinel + `ErrUnreadable: true` non-root or root-abort; mid-readdir EACCES → step 5b; ENOENT → step 5c; etc.). The **only** functional difference is *how* dirents are read and *how* stat data is fetched.
-- **Raw `getdents64` dirent loop** — Per-worker reusable `[]byte` buffer (64 KiB; § 4.3 explains the size choice) passed into `unix.Getdents(fd, buf)`. The buffer is parsed in-place into `linux_dirent64` records (`d_ino`, `d_off`, `d_reclen`, `d_type`, `d_name`); no Go `os.DirEntry` allocation per entry. Names are decoded as `string(d_name)` — a single allocation per entry, vs stdlib's two-string-plus-DirEntry-wrapper per entry. `d_type` is used to skip a `statx` mode-check round-trip when it's `DT_REG`/`DT_DIR`/`DT_LNK`/`DT_FIFO`/`DT_SOCK`/`DT_CHR`/`DT_BLK`; **statx is still called for every accounted entry** to retrieve `dev`/`ino`/`nlink`/`blocks`/`size` (SPEC § 6.3: "`d_type` from dirents only gives the kind hint — it carries no accounting fields and cannot replace `statx`/`Lstat`").
+- **Raw `getdents64` dirent loop** — Per-worker reusable `[]byte` buffer (64 KiB; § 4.3 explains the size choice) passed into `unix.Getdents(fd, buf)`. The buffer is parsed in-place into `linux_dirent64` records (`d_ino`, `d_off`, `d_reclen`, `d_type`, `d_name`); no Go `os.DirEntry` allocation per entry. Names are decoded as `string(d_name)` — a single allocation per entry, vs stdlib's two-string-plus-DirEntry-wrapper per entry. **`d_type` is not used by the walker** — `unix.Statx` is called for every entry to retrieve `dev`/`ino`/`nlink`/`blocks`/`size`, and the type bits in `stx_mode` are the authoritative classification source (SPEC § 6.3: "`d_type` from dirents only gives the kind hint — it carries no accounting fields and cannot replace `statx`/`Lstat`"). The parser exposes `d_type` on the `dirent` struct for completeness / possible future use (and so the test seam can inject mixed types); the walker consumer ignores it.
 - **`unix.Statx` with minimal field mask** — Every per-entry stat call uses:
   - `mask = STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_INO | STATX_SIZE | STATX_BLOCKS` (the union "what Phase 1+2+3 actually consume" — § 4.4 derives the mask from the existing `statInfo` consumers); this is exactly `STATX_BASIC_STATS | STATX_BLOCKS` minus `STATX_{ATIME,MTIME,CTIME,UID,GID}` (we don't read times or ownership).
   - `flags = unix.AT_STATX_SYNC_AS_STAT | unix.AT_SYMLINK_NOFOLLOW` by default (matches `Lstat` semantics for default-mode operation). Under `-L`, when resolving a target, omit `AT_SYMLINK_NOFOLLOW` (matches `Stat`).
@@ -20,13 +20,13 @@ In scope (Phase 4 must ship all of these):
   - one `getdentsBuf [64 << 10]byte` (`64 KiB`) for `unix.Getdents`, reused across every directory and every `Getdents` call within a directory;
   - one `statxBuf unix.Statx_t` reused across every entry stat call;
   - a small per-job slice `working []model.Entry` (Phase 1 already does this).
-  These live in the worker goroutine's stack frame; no `sync.Pool`, no shared state, no allocation in the per-entry hot path beyond the unavoidable `model.Entry` slice grow + `string(d_name)`.
+  These are local variables in `workerLoop` — allocated **once per worker** (the worker goroutine's lifetime spans one entire `WalkRoot` call) and reused across every directory the worker processes. Go's escape analysis decides whether they end up on the stack or heap; we only contract that they're allocated once-per-worker, not once-per-dir. No `sync.Pool`, no shared state. The per-entry hot path adds only the unavoidable allocations: one `string(d_name)` per accounted entry and the amortized `[]model.Entry` slice grow (Go's `append` doubles capacity, so amortized O(1) per entry).
 - **Shared coordinator** — Extracted from `internal/walk/stdlib/coordinator.go` into a new package `internal/walk/coord/coord.go` at M1, exposed publicly (`coord.Coordinator`, `coord.New`, `coord.AddInFlight`/`Push`/`Pop`/`Done`/`SetRootError`/`RootError`) and consumed by both `stdlib` and `linux` walkers. Internal-only test helpers (`inFlight`, `isCancelled`, `isClosed`, `snapshot`) become `InFlight`/`IsCancelled`/`IsClosed`/`Snapshot` so the moved tests still compile. Stdlib's existing `coordinator_test.go` migrates with the file (now `internal/walk/coord/coord_test.go`). **The migration is invisible at the binary level** — stdlib's behavior is byte-identical before and after M1; the conformance tests in M5 catch any regression.
 - **`--walker=auto|linux|stdlib` CLI flag** — Default `auto`. Validation: any value outside `{auto, linux, stdlib}` → exit 1 with `invalid --walker="<v>" (want: auto|linux|stdlib)`. Resolution:
-  - `auto` → `linux` on `runtime.GOOS == "linux"`, else `stdlib`. The decision happens at flag-resolution time, not at `WalkRoot` dispatch, so the resolved walker name appears in JSON `meta.walker` (§ 4.7) and any later diagnostic.
+  - `auto` → `linux` on `runtime.GOOS == "linux"`, else `stdlib`. The decision happens at flag-resolution time, not at `WalkRoot` dispatch, so the resolved walker name is stable through the rest of `runDude` (used by any later diagnostic). The resolved walker name does **NOT** appear in user-facing JSON output — that would by itself break stable-subset byte-identity across walkers (§ 4.8 documents `meta.walker` as an in-test diagnostic only, deferred from the user-facing surface).
   - `linux` on non-linux → exit 1 with `--walker=linux is only available on linux (this binary was built for <GOOS>)`. The error fires at flag-validation time, before any walk happens.
   - `stdlib` is always available; selecting it explicitly works on linux too (used by the conformance tests).
-- **`cmd/dude/walker_linux.go` / `walker_other.go` pair** — `//go:build linux` and `//go:build !linux`. Both expose `newLinuxWalker(out outputs) (walk.Walker, error)`. On linux the constructor returns `linux.NewWalker()` (with the CLI's callback wiring); on non-linux it returns `nil, errLinuxUnavailable` (Phase 4 ships a typed sentinel so the CLI can produce the exact-text error above without coupling the dispatch path to the platform-detection check). Keeps the `internal/walk/linux` import out of non-linux builds entirely — matches SPEC § 11.3's "macOS build-only smoke to catch `//go:build linux` mistakes."
+- **`cmd/dude/walker_linux.go` / `walker_other.go` pair** — `//go:build linux` and `//go:build !linux`. Both expose `newLinuxWalker() walk.Walker` and `linuxWalkerAvailable() bool`. On linux the constructor returns `linux.NewWalker()`; on non-linux it returns `nil` and `linuxWalkerAvailable()` returns `false`. The CLI's validation in `resolveWalker` (§ 4.8) is the user-facing gate — `--walker=linux` on a non-linux build is rejected before dispatch with a typed error. Keeps the `internal/walk/linux` import out of non-linux builds entirely — matches SPEC § 11.3's "macOS build-only smoke to catch `//go:build linux` mistakes."
 - **Conformance tests** — For every Phase 1+2+3 fixture, `dude --walker=linux --json` and `dude --walker=stdlib --json` produce **byte-identical stable-subset JSON** (post-`render.StripVolatile`, which already strips `started_at` / `elapsed_ms` per PHASE_2.md § 4.7). Tested across the **full Phase 3 13-combo bit-identity matrix** under each walker independently, and additionally cross-walker on at least one combo per fixture. **The conformance contract is JSON-level** (per SPEC § 11.3) — we do not compare raw event streams (workers race within a root).
 - **Cross-walker bit-identity for `--walker=auto`** — On linux, `auto` is `linux`; therefore on a linux CI runner, `dude --json /tmp` (default walker) is byte-identical (stable-subset) to `dude --walker=linux --json /tmp` and to `dude --walker=stdlib --json /tmp`. The bit-identity matrix's existing entries are run under `linux` (default on linux); a new "stdlib-cross" pass runs the same matrix under `--walker=stdlib` and diffs against the linux-default output.
 - **Benchmark harness** (`bench/walker_bench_test.go`, build-tagged `//go:build linux && benchwalk`) — Generates a synthetic tree of N files in M dirs (parametric; defaults to N=10000, M=500 for fast iteration; explicit `BENCH_FILES=1000000 BENCH_DIRS=50000` env override for the SPEC § 12 reference dataset). Times each walker (`stdlib`, `linux`) and `du -sh` against the same tree. Reports wall-clock and `b.ReportAllocs()` numbers in a stable format. **Bench tag** (`benchwalk`) means `go test ./bench/...` doesn't run benchmarks unless `-tags=benchwalk` is added — CI doesn't run them; humans do, on a dedicated host, per SPEC § 12. Numbers are **tracked goals, not gates** (§ 6 DoD makes no `≥3×` claim — only that the bench compiles and runs without crashing).
@@ -225,6 +225,13 @@ import (
 // allocation saving.
 const getdentsBufSize = 64 << 10
 
+// AIDEV-NOTE: The 64 KiB buffer is a local variable in workerLoop —
+// allocated once per worker (workers live for one WalkRoot call). Go's
+// escape analysis decides whether it ends up on the stack or heap; the
+// contract here is "once-per-worker," not "on the stack." If escape
+// analysis pushes it to the heap, we still get the once-per-worker
+// reuse, which is what matters for throughput.
+
 // linux_dirent64 layout (man 2 getdents64):
 //   ino_t          d_ino;     // 8 bytes
 //   off_t          d_off;     // 8 bytes
@@ -255,7 +262,12 @@ type dirent struct {
 //
 // Returns the number of records yielded, or an error if a malformed
 // record is encountered (d_reclen == 0, d_reclen < direntPrefixSize,
-// or d_reclen would extend past `n`).
+// d_reclen % 8 != 0, or d_reclen would extend past `n`).
+//
+// Endianness: getdents64 writes native-endian scalars (the syscall is
+// kernel-internal struct copy — no on-wire conversion). Use
+// binary.NativeEndian (Go 1.21+) so the parser works on ppc64 / s390x
+// alongside the more common amd64 / arm64.
 func parseDirents(buf []byte, n int, yield func(d dirent) bool) (int, error) {
     if n <= 0 {
         return 0, nil
@@ -270,17 +282,23 @@ func parseDirents(buf []byte, n int, yield func(d dirent) bool) (int, error) {
             return count, errors.New("dirent truncated: not enough bytes for fixed prefix")
         }
         // d_reclen is at offset 16 (after d_ino[0..8) and d_off[8..16)).
-        reclen := binary.LittleEndian.Uint16(buf[offset+16 : offset+18])
+        reclen := binary.NativeEndian.Uint16(buf[offset+16 : offset+18])
         if reclen == 0 {
             return count, errors.New("dirent has zero d_reclen (would loop forever)")
         }
         if int(reclen) < direntPrefixSize {
             return count, errors.New("dirent d_reclen smaller than fixed prefix")
         }
+        if reclen%8 != 0 {
+            // linux_dirent64 is padded to 8-byte alignment by the kernel
+            // (see fs/readdir.c filldir64). A reclen that isn't a multiple
+            // of 8 means the buffer is corrupt.
+            return count, errors.New("dirent d_reclen not 8-byte aligned")
+        }
         if offset+int(reclen) > n {
             return count, errors.New("dirent d_reclen would extend past buffer")
         }
-        ino := binary.LittleEndian.Uint64(buf[offset : offset+8])
+        ino := binary.NativeEndian.Uint64(buf[offset : offset+8])
         dtype := buf[offset+18]
         // d_name starts at offset 19 (within the record). It is null-
         // terminated and padded to make d_reclen a multiple of 8. We
@@ -356,6 +374,8 @@ Tests cover:
 - Truncated buffer (`d_reclen` extends past `n`) → returns error after the records it managed to read.
 - Zero `d_reclen` → returns error (would loop forever).
 - `d_reclen < 19` → returns error.
+- `d_reclen % 8 != 0` → returns error (kernel pads to 8-byte alignment; misaligned record means buffer corruption).
+- Native-endian parse round-trip: synthesize a `linux_dirent64`-shape record on the test host (so the parser sees the host's native bytes), feed it through `parseDirents`, assert recovered fields match. Catches accidental `binary.LittleEndian` regression on ppc64 / s390x.
 - Names with embedded null padding (the kernel pads to 8-byte alignment; trailing nulls must be stripped).
 - 255-character names (POSIX `NAME_MAX`).
 - Early-stop via `yield(d) == false` → returns `io.EOF` and the count so far.
@@ -377,8 +397,10 @@ New file. Statx wrapper with minimal field mask.
 package linux
 
 import (
+    "errors"
     "io/fs"
     "syscall"
+    "time"
 
     "golang.org/x/sys/unix"
 
@@ -410,18 +432,42 @@ const (
     statxFlagsFollow   = unix.AT_STATX_SYNC_AS_STAT
 )
 
+// errStatxIncomplete is returned by statAt when the kernel ignored part
+// of our requested field mask (e.g. unusual filesystem; statx(2) says
+// the kernel may clear bits in stx_mask even on success). Callers map
+// this to runningErrs.Other and skip the entry — better than silently
+// trusting zero-valued fields for accounting.
+var errStatxIncomplete = errors.New("statx returned without all required fields")
+
+// requiredStatxFields is the subset of statxMask the rest of the walker
+// unconditionally reads (Mode + Ino + Size + Blocks). NLINK is requested
+// for completeness with stdlib's Stat_t.Nlink, but the reducer never
+// gates dedup on it (SPEC § 3.2 "We track every accounted leaf inode,
+// not just nlink > 1"), so a missing NLINK bit downgrades to zero
+// rather than rejecting the entry. TYPE is part of Mode in practice
+// (S_IFMT bits live in stx_mode).
+const requiredStatxFields = unix.STATX_TYPE | unix.STATX_MODE | unix.STATX_INO | unix.STATX_SIZE | unix.STATX_BLOCKS
+
 // statAt invokes unix.Statx at `dirfd` for `name` (relative to dirfd) and
 // fills the provided unix.Statx_t. The buffer is caller-owned (reusable)
 // so we don't allocate per call.
 //
 // Returns the same errors unix.Statx returns; the caller maps EACCES /
 // EPERM / ENOENT / etc. via the existing classifyMetadataErr logic.
+// Additionally returns errStatxIncomplete when the kernel cleared any of
+// the bits we depend on (see requiredStatxFields).
 func statAt(dirfd int, name string, follow bool, out *unix.Statx_t) error {
     flags := statxFlagsNoFollow
     if follow {
         flags = statxFlagsFollow
     }
-    return unix.Statx(dirfd, name, flags, int(statxMask), out)
+    if err := unix.Statx(dirfd, name, flags, int(statxMask), out); err != nil {
+        return err
+    }
+    if out.Mask&requiredStatxFields != requiredStatxFields {
+        return errStatxIncomplete
+    }
+    return nil
 }
 
 // statxToFileInfo wraps a unix.Statx_t in a minimal fs.FileInfo so we
@@ -519,6 +565,7 @@ Tests cover:
 - `statAt(follow=true)` on a symlink returns the target's stat; `statAt(follow=false)` returns the symlink's stat.
 - `statAt` on a missing entry returns `unix.ENOENT` (wrapping; tests use `errors.Is`).
 - `statAt` on a permission-denied entry returns `unix.EACCES` (created via `chmod 0` + restored in `t.Cleanup`).
+- **`statAt` `stx_mask` validation**: a hand-constructed `unix.Statx_t` with `Mask` lacking one of `requiredStatxFields` produces `errStatxIncomplete` when fed through a test seam (since the kernel won't reliably drop bits on a regular ext4 testbed). The walker-level test (`walker_test.go`) confirms `errStatxIncomplete` rolls up to `Other++` via `classifyMetadataErr`'s default branch, mirroring the malformed-dirent path.
 
 `AIDEV-NOTE:` on `statxMask` being **smaller** than `STATX_BASIC_STATS|STATX_BLOCKS` — the kernel allows masking out fields we don't read (times, uid, gid), which is a small per-call saving. The mask is the union of every field the rest of the codebase reads from `statInfo`'s return tuple; if a future change adds e.g. `mtime` to `model.Entry`, this mask MUST grow to match.
 
@@ -633,14 +680,17 @@ func (w *Walker) WalkRoot(ctx context.Context, opts model.WalkOptions, root mode
 
 // workerLoop allocates its per-worker reusable buffers ONCE (here, on
 // goroutine entry) and reuses them across every directory the worker
-// processes. The buffers are stack-frame locals — Go runs goroutines
-// with growable stacks, so allocating 64 KiB up-front is fine (the
-// stack grows on first deep-call, not on init). No sync.Pool, no shared
-// state across workers.
+// processes. Go's escape analysis decides stack-vs-heap; we contract
+// only that the allocation happens once per worker, not once per
+// directory. No sync.Pool, no shared state across workers.
 //
 // AIDEV-NOTE: getdentsBuf and statxBuf MUST be per-worker, not per-job.
-// Per-job allocation would defeat the whole Phase 4 win. Tests cover
-// the no-allocation-in-hot-path invariant via b.ReportAllocs() in M5.
+// Per-job allocation would defeat the whole Phase 4 win — the perf
+// goal is a small constant number of allocations per WalkRoot call,
+// not per entry. The benchmark in § 4.10 compares per-entry allocs/op
+// against the stdlib walker (lower = better; absolute zero is not
+// claimed because each WalkRoot call still allocates the worker pool
+// and the result channel).
 func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, c *coord.Coordinator, sink chan<- model.ReducerInput, rootDev uint64) {
     var (
         getdentsBuf [getdentsBufSize]byte
@@ -662,10 +712,16 @@ func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, c *
 func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, c *coord.Coordinator, sink chan<- model.ReducerInput, job model.DirJob, rootDev uint64, getdentsBuf []byte, statxBuf *unix.Statx_t) {
     isRoot := job.Depth == 0
 
-    // Step 1: open the directory. unix.Open with O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW (the latter to match Lstat
-    // semantics for the dir itself — Phase 4 walks symlinks via -L target
-    // resolution at the entry level, not at open time).
-    dirfd, err := unix.Open(job.Path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+    // Step 1: open the directory. unix.Open with O_RDONLY|O_DIRECTORY|O_CLOEXEC.
+    // We deliberately do NOT pass O_NOFOLLOW: under -L the walker enqueues
+    // DirJobs whose Path remains the *symlink* path (the entry-level resolver
+    // confirms the target is a directory; the actual open follows the link).
+    // Phase 2's symlink-to-directory root case (SPEC § 6.3 step 2 trailing-/
+    // rule) likewise relies on the open following the link. The cycle check
+    // upstream (entry-level resolver + Ancestors stack) already prevents
+    // re-traversal of self-loops; O_NOFOLLOW at this site would gratuitously
+    // break those legitimate cases.
+    dirfd, err := unix.Open(job.Path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
     if err != nil {
         w.handleOpenErr(walkCtx, c, sink, opts, job, isRoot, err)
         return
@@ -692,13 +748,13 @@ streamLoop:
                 return !stop
             })
             if perr != nil && !errors.Is(perr, io.EOF) {
-                // Malformed dirent — surface as a walk error on this dir
-                // and abandon further enumeration. The reducer still gets
-                // whatever entries we managed to process.
-                runningErrs.Other++
-                if w.verbose != nil {
-                    w.verbose(job.Path, perr)
-                }
+                // Malformed dirent — surface as a walk error on this
+                // dir and abandon further enumeration. handleReaddirErr
+                // (called via readErr below) classifies and increments
+                // runningErrs.Other exactly once, then emits the final
+                // batch with whatever entries we managed to process.
+                // We deliberately do NOT bump runningErrs.Other or
+                // call w.verbose here — that would double-count.
                 readErr = perr
                 break streamLoop
             }
@@ -897,9 +953,9 @@ var _ interface {
 
 Helpers `handleOpenErr`, `handleReaddirErr`, `classifyMetadataErr`, `pushSubdirs`, `sendBatch`, `classifyKind`, `buildEntry`, `entryBytes`, `dirBytes`, `isPermDenied`, `isNotFound`, `emitBrokenSymlinkErr`, `isCycle` are **verbatim copies** of their stdlib counterparts (with `int` `dirfd` substituted where the stdlib version uses a handle and `*unix.Statx_t` where the stdlib version uses `fs.FileInfo`). See M5's conformance tests for the regression gate against drift.
 
-`AIDEV-NOTE:` on `O_NOFOLLOW` at the directory `open` — Phase 4 follows the stdlib pattern (which uses `os.Open` → not no-follow on the dir itself, but the cycle-detection ancestor stack prevents revisiting). Using `O_NOFOLLOW` here is mostly belt-and-suspenders; the case it catches is "operator hand-crafted a symlink-to-dir that wasn't resolved at root-stat time" — Phase 2's CLI pre-stat already prevents this for roots, and Phase 2's `-L` per-entry handling does it for non-roots. We pin the flag explicitly so future refactors don't accidentally drop it.
+`AIDEV-NOTE:` on **omitting** `O_NOFOLLOW` at the dir open — under `-L` the walker resolves a symlink-to-directory at the entry-level resolver (statx with follow) and enqueues a `DirJob` whose `Path` is the symlink path; when the worker pops that job and opens it, the open MUST follow the link to reach the real directory. The cycle-detection ancestor stack (`isCycle` on `(Dev, Ino)`) prevents re-traversal of self-loops, so we don't need `O_NOFOLLOW` as a second line of defense. The SPEC § 6.3 trailing-`/` symlink-to-directory root operand case also relies on follow-at-open.
 
-`AIDEV-NOTE:` on `unix.O_DIRECTORY` — guarantees `open` returns `ENOTDIR` if the target is not a directory, even if it's a symlink to a non-dir. Pairs with `O_NOFOLLOW` to make the open self-validating; non-directory operands never reach this path (CLI pre-stat routes them as `RootEntry`, not `WalkRoot`).
+`AIDEV-NOTE:` on `unix.O_DIRECTORY` — guarantees `open` returns `ENOTDIR` if the target is not a directory. Non-directory operands never reach this path (CLI pre-stat routes them as `RootEntry`, not `WalkRoot`); `O_DIRECTORY` is a defensive guard against future refactors that might allow a non-dir to reach the queue.
 
 Tests (`internal/walk/linux/walker_test.go`) cover:
 - Single-file directory: `WalkRoot` emits one DirBatch with one Entry.
@@ -953,26 +1009,21 @@ New file. `//go:build !linux`.
 package main
 
 import (
-    "errors"
-
     "github.com/jafo/dude/internal/walk"
 )
 
 // linuxWalkerAvailable reports false on non-linux platforms.
 func linuxWalkerAvailable() bool { return false }
 
-// errLinuxUnavailable is returned by newLinuxWalker on non-linux. The
-// CLI catches this and emits the documented error message.
-var errLinuxUnavailable = errors.New("--walker=linux is only available on linux")
-
-// newLinuxWalker on non-linux returns nil + the unavailable sentinel
-// without ever importing internal/walk/linux (build tag prevents).
+// newLinuxWalker on non-linux returns nil. The CLI's validation in
+// resolveWalker (§ 4.8) rejects --walker=linux at flag-parse time on
+// non-linux, so this function is never called on the happy path. It
+// exists only to make the constructor symbol present in every build
+// (otherwise main.go's dispatch wouldn't compile on non-linux).
+//
+// Tests that bypass resolveWalker MUST check linuxWalkerAvailable()
+// before calling — calling the returned nil walker will panic.
 func newLinuxWalker() walk.Walker {
-    // Returning nil here is safe because the CLI's validation rejects
-    // --walker=linux at flag-parse time on non-linux (see § 4.8). This
-    // function is only reachable if validation is bypassed (e.g. in
-    // tests); in that case the caller checks linuxWalkerAvailable()
-    // first.
     return nil
 }
 ```
@@ -1036,17 +1087,22 @@ var walker walk.Walker
 switch resolvedWalker {
 case "linux":
     if !linuxWalkerAvailable() {
-        // resolveWalker already gated this; defensive check.
-        cw.Errf("--walker=linux is not built into this binary")
-        return &exitCodeError{code: 1, err: errLinuxUnavailable}
+        // Unreachable on the happy path — resolveWalker rejects
+        // --walker=linux on non-linux at flag-validation time. This
+        // defensive check exists in case a future refactor lets the
+        // dispatch be reached without validation (e.g. test harness).
+        err := fmt.Errorf("--walker=linux is not built into this binary")
+        cw.Errf("%s", err.Error())
+        return &exitCodeError{code: 1, err: err}
     }
     walker = newLinuxWalker()
 case "stdlib":
     walker = stdlib.NewWalker()
 default:
     // Unreachable — resolveWalker validates above.
-    cw.Errf("internal error: unresolved walker %q", resolvedWalker)
-    return &exitCodeError{code: 1, err: fmt.Errorf("unresolved walker %q", resolvedWalker)}
+    err := fmt.Errorf("internal error: unresolved walker %q", resolvedWalker)
+    cw.Errf("%s", err.Error())
+    return &exitCodeError{code: 1, err: err}
 }
 walker.SetPermReporter(cw.ReportPerm)
 walker.SetVerboseLogger(func(path string, err error) {
@@ -1098,17 +1154,21 @@ Tests (`cmd/dude/main_test.go`) cover:
 
 1. **`TestE2E_WalkerConformance`** — For each fixture in the existing `OracleFixtures()` list, run `dude --walker=stdlib --json` and `dude --walker=linux --json` against the fixture, strip volatile fields via `render.StripVolatile`, assert byte-identity. **Linux-only** (`testing.Short` skip on non-linux via `if runtime.GOOS != "linux" { t.Skip(…) }`). Subtests per fixture; uses the existing subprocess test harness (Phase 2's `runDude` helper).
 
-2. **`TestE2E_WalkerConformanceMatrix`** — For each fixture × each Phase 3 13-combo, run both walkers and assert stable-subset byte-identity. 16 fixtures × 13 combos = 208 conformance assertions. Linux-only. Parallel `t.Parallel()` per subtest to keep runtime under 60s.
+2. **`TestE2E_WalkerConformanceCanonical`** — SPEC § 11.3's **canonical conformance form**: `dude --walker=stdlib --json --bytes --apparent-size --sort=name <fixture>` is byte-identical (post-`StripVolatile`) to `dude --walker=linux --json --bytes --apparent-size --sort=name <fixture>` for every fixture. This is the explicit SPEC-mandated case — the Phase 3 13-combo matrix happens not to include this specific quadruple of flags, so we name it as a separate test to guarantee coverage. Linux-only.
 
-3. **`TestE2E_WalkerLinuxCancellation`** — Spawn `dude --walker=linux --tree /home`, SIGINT mid-walk, verify exit 2 + `(interrupted)` footer + no goroutine leak (`goleak.VerifyNone(t)` in the subprocess's own test harness via `--goleak` env var, mirroring Phase 2's approach).
+3. **`TestE2E_WalkerConformanceMatrix`** — For each fixture × each Phase 3 13-combo, run both walkers and assert stable-subset byte-identity. 16 fixtures × 13 combos = 208 conformance assertions. Linux-only. Parallel `t.Parallel()` per subtest to keep runtime under 60s.
 
-4. **`TestE2E_WalkerLinuxBitIdentityRerun`** — Run `dude --walker=linux --json --tree --depth=3 --histo=all --bytes /tmp` 10 times; assert all 10 stable-subset outputs are byte-identical. Same shape as the Phase 3 matrix's per-combo bit-identity check; this just locks in linux-specific determinism (the linux walker uses raw `getdents` ordering, which is filesystem-order — the reducer's lex-sort eliminates ordering as a determinism risk, but the explicit test gates that).
+4. **`TestE2E_WalkerConformanceTraversalFlags`** — Cross-walker JSON byte-identity (post-`StripVolatile`) for every Phase 2 traversal-semantic flag combination, against the Phase 2 fixture suite that exercises each: `-L` (NewSymlinkAsOperand, NewInTreeSymlinkNoFollow + `-L`, NewBrokenSymlinkInTree + `-L`), `-l` (NewHardlinkAcrossDirs + `-l`), `-x` (NewCrossFSDir + `-x`, NewCrossFSDir + `-L -x` to exercise the **resolved-target cross-device** case per SPEC § 3.6), `-l --shallow` (interactions). Each combo is one subtest; subtests are `t.Parallel()`. **Why named explicitly:** Phase 3's 13-combo matrix uses only Phase 1+3 flags; SPEC § 3.6 / § 6.2 step 3 promise that `-L`, `-l`, `-x` work identically across walkers, and the conformance contract is meaningless if those flags aren't covered.
 
-5. **`TestE2E_WalkerLinuxBuildTagPresence`** — A non-test assertion that fails the linux conformance suite if `linuxWalkerAvailable()` returns false; safety net for CI configuration bugs.
+5. **`TestE2E_WalkerLinuxCancellation`** — Spawn `dude --walker=linux --tree /home`, SIGINT mid-walk, verify exit 2 + `(interrupted)` footer + no goroutine leak (`goleak.VerifyNone(t)` in the subprocess's own test harness via `--goleak` env var, mirroring Phase 2's approach).
 
-6. **`TestE2E_WalkerAutoDefault`** — `dude --json /tmp` (no explicit `--walker`) is byte-identical to `dude --walker=linux --json /tmp` on linux; same as `dude --walker=stdlib --json /tmp` on non-linux. Confirms the `auto` resolution.
+6. **`TestE2E_WalkerLinuxBitIdentityRerun`** — Run `dude --walker=linux --json --tree --depth=3 --histo=all --bytes /tmp` 10 times; assert all 10 stable-subset outputs are byte-identical. Same shape as the Phase 3 matrix's per-combo bit-identity check; this just locks in linux-specific determinism (the linux walker uses raw `getdents` ordering, which is filesystem-order — the reducer's lex-sort eliminates ordering as a determinism risk, but the explicit test gates that).
 
-7. **`TestE2E_WalkerInvalidExits1`** — `dude --walker=foo /tmp` exits 1; stderr contains the documented error.
+7. **`TestE2E_WalkerLinuxBuildTagPresence`** — A non-test assertion that fails the linux conformance suite if `linuxWalkerAvailable()` returns false; safety net for CI configuration bugs.
+
+8. **`TestE2E_WalkerAutoDefault`** — `dude --json /tmp` (no explicit `--walker`) is byte-identical to `dude --walker=linux --json /tmp` on linux; same as `dude --walker=stdlib --json /tmp` on non-linux. Confirms the `auto` resolution.
+
+9. **`TestE2E_WalkerInvalidExits1`** — `dude --walker=foo /tmp` exits 1; stderr contains the documented error.
 
 `AIDEV-NOTE:` on `TestE2E_WalkerConformanceMatrix` being the regression gate for divergence — if any per-entry pipeline step (statx mask, dirent parsing, error classification) drifts between stdlib and linux, this test fails for at least one combo on at least one fixture. The 208-assertion matrix is the cheap insurance policy against "the two walkers slowly drift apart."
 
@@ -1154,8 +1214,11 @@ func benchTree(b *testing.B) string {
 }
 
 // BenchmarkWalkerStdlib measures the stdlib walker's per-WalkRoot cost
-// against the cached bench tree. b.ReportAllocs() is set to surface
-// the per-entry allocation profile.
+// against the cached bench tree. b.ReportAllocs() surfaces the
+// per-iteration allocation profile (note: each iteration allocates the
+// worker pool, the sink channel, a drain goroutine, and per-entry
+// strings — absolute "zero allocs" is not achievable; the value is in
+// the cross-walker delta vs BenchmarkWalkerLinux).
 func BenchmarkWalkerStdlib(b *testing.B) {
     root := benchTree(b)
     rs := buildRootSpec(b, root)
@@ -1303,6 +1366,8 @@ Targeted unit tests filling out the corners that M2 didn't cover (because M2 foc
 - `-L` cycle (`/r/loop -> .`) — confirms `cycleLog` callback fires + silent skip + no counter bump.
 - `-L` cycle (transitive: `/a -> /b -> /a`) — confirms ancestor stack catches it on the second hop.
 - `-x` across bind-mount — confirms cross-fs dir skipped silently.
+- `-L -x` resolved-target cross-device — confirms the post-resolution re-check (linux/walker.go's `if opts.FollowSymlinks && opts.OneFS && dev != rootDev` branch) drops a symlink-to-dir whose **target** lives on a different filesystem. Mirrors `stdlib`'s existing test for the same case (SPEC § 3.6).
+- `-x` cross-device non-directory retention — confirms a non-directory entry with `dev != rootDev` is STILL accounted (SPEC § 3.6: "Non-directory entries with a different `st_dev` (e.g. file bind-mounts) are still accounted").
 - `--exclude '*.tmp'` — confirms basename glob matches; root-relative glob matches.
 - Very long name (255 char `NAME_MAX`) — confirms `string(d.Name)` doesn't truncate.
 - Symlink-to-special (`-L` to a FIFO) — confirms `Kind == KindSpecial`, `Bytes` per § 3.1.
@@ -1348,7 +1413,8 @@ Each item must hold:
 - [ ] **`linux.NewWalker()`** returns a `*Walker` that satisfies the `walk.Walker` interface (including the four callback setters added in M3).
 - [ ] **Raw `getdents64`**: linux walker uses `unix.Getdents(fd, buf)` directly into a reusable 64 KiB buffer; no `os.File.ReadDir` call in `internal/walk/linux/*.go`.
 - [ ] **`unix.Statx` with minimal field mask**: every per-entry stat call uses `mask = STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_INO | STATX_SIZE | STATX_BLOCKS` (and no other bits); flag pair `AT_STATX_SYNC_AS_STAT | AT_SYMLINK_NOFOLLOW` for default-mode, just `AT_STATX_SYNC_AS_STAT` for `-L` target follow. Verified by reading `internal/walk/linux/statx.go`'s `statxMask` constant.
-- [ ] **Per-worker reusable buffers**: `[getdentsBufSize]byte` (64 KiB) and `unix.Statx_t` are allocated once on `workerLoop` entry and reused. **No `sync.Pool`** for either. Confirmed by `b.ReportAllocs()` showing zero per-entry allocations beyond the unavoidable `string(d_name)` + `[]model.Entry` growth.
+- [ ] **`stx_mask` post-call validation**: after every successful `unix.Statx` call, `statAt` checks `out.Mask & requiredStatxFields == requiredStatxFields` and returns `errStatxIncomplete` otherwise. The walker maps `errStatxIncomplete` to `runningErrs.Other++` (via `classifyMetadataErr`'s default branch) so unusual filesystems that drop mask bits don't silently produce zero-byte accounting.
+- [ ] **Per-worker reusable buffers**: `[getdentsBufSize]byte` (64 KiB) and `unix.Statx_t` are allocated **once per worker** (in `workerLoop`'s local-variable preamble) and reused across every directory that worker processes. **No `sync.Pool`** for either. Verified by source review (no `getdentsBuf := make(...)` inside `processJob` or `processDirent`); the benchmark in § 4.10 additionally surfaces the per-entry allocation profile via `b.ReportAllocs()` for regression detection.
 - [ ] **`--walker=auto|linux|stdlib`** flag wired. Default `auto`. Resolution: `auto → linux` on linux, `auto → stdlib` elsewhere. `linux` on non-linux → exit 1 with the documented error text. Invalid value → exit 1 with the documented error text.
 - [ ] **`linuxWalkerAvailable()`** matches `runtime.GOOS == "linux"`. The `internal/walk/linux` package is NOT imported on non-linux builds (verified by `go list -deps ./cmd/dude` on macOS not including `internal/walk/linux`).
 - [ ] **Cross-walker conformance** (the headline DoD item): for every fixture and every Phase 3 bit-identity combo, `dude --walker=stdlib --json` and `dude --walker=linux --json` produce **byte-identical stable-subset JSON** (post-`render.StripVolatile`). Tested across all 16 fixtures × 13 combos = 208 cross-walker assertions; linux-only (`testing.Short()` and `runtime.GOOS == "linux"` gates).
@@ -1356,8 +1422,8 @@ Each item must hold:
 - [ ] **`--walker=auto` default behavior**: on linux, `dude --json /tmp` and `dude --walker=linux --json /tmp` produce byte-identical stable-subset JSON.
 - [ ] **Cancellation under `linux`**: SIGINT mid-walk → exit 2 + `(interrupted)` footer + `goleak.VerifyNone(t)` clean.
 - [ ] **Error path parity**: every error class (root EACCES, root ENOENT, root other I/O, non-root EACCES open, non-root mid-readdir EACCES, ENOENT race, broken `-L` symlink, `-L` cycle, malformed dirent) produces the same DirBatch shape and same error counts under linux as under stdlib. Tested per error class with a fixture exercising it.
-- [ ] **`-L` / `-x` / `-l` semantics identical** under both walkers. Confirmed by the existing Phase 2 fixture suite running against both walkers (the conformance matrix covers this implicitly; explicit tests for each flag combination assert it directly).
-- [ ] **No per-entry allocation in the hot path**: `BenchmarkWalkerLinux` reports `0 allocs/op` beyond fixed setup. (Tracked goal; not a CI gate — recorded in CHANGELOG / `bench/BENCHMARKS.md`.) For comparison, `BenchmarkWalkerStdlib` typically reports ~3-5 allocs/op (DirEntry, FileInfo wrapper, name string).
+- [ ] **`-L` / `-x` / `-l` semantics identical** under both walkers. Confirmed **explicitly** by `TestE2E_WalkerConformanceTraversalFlags` (§ 4.9 test 4), which runs the Phase 2 fixture suite under both walkers for each of: `-L`, `-l`, `-x`, `-L -x` (cross-device resolved target), `-x` cross-device non-directory retention, `-l --shallow`. The Phase 3 13-combo matrix does NOT cover Phase 2 traversal flags, so this is its own gate.
+- [ ] **Lower per-entry allocation in the hot path than stdlib**: `BenchmarkWalkerLinux`'s `allocs/op` figure is strictly less than `BenchmarkWalkerStdlib`'s on the same fixture (tracked goal; not a CI gate — recorded informally in `bench/BENCHMARKS.md` when run on a dedicated host). The absolute floor is **not zero** — each `WalkRoot` call allocates the worker pool, the sink channel, a drain goroutine, and (per-entry) one `string(d_name)` plus amortized `[]model.Entry` grow. Absolute numbers vary by Go release; the cross-walker comparison is the invariant.
 - [ ] **Tracked perf goal** (SPEC § 12): `dude --walker=linux` wall-clock against the reference dataset (~50k files / ~50 GiB) is **~3–5× faster than `du -sh`** on warm cache (informational; recorded on dedicated bench host, not CI-gated).
 - [ ] **Benchmark harness** (`bench/walker_bench_test.go`) compiles under `-tags=benchwalk linux` and runs without crashing on a small (10k file) tree. Build-tag isolation: `go test ./bench/...` without `-tags=benchwalk` runs zero benchmarks (per Go test conventions).
 - [ ] **Macos / non-linux build** still compiles: `GOOS=darwin go build ./...` succeeds; `GOOS=windows go build ./...` succeeds. Walker imports respect the build tag.
@@ -1389,9 +1455,9 @@ Hot paths in Phase 4 that warrant `AIDEV-NOTE:`:
 
 - `internal/walk/coord/coord.go` — extracted from stdlib in M1; same lock discipline, same in-flight invariant, same cancellation semantics; cross-walker contract.
 - `internal/walk/linux/getdents.go` — `getdentsBufSize = 64 KiB` per-worker reusable buffer; `parseDirents` yield-callback to avoid intermediate slice allocation; `d_name` lifetime contract (points into caller's buffer; do not retain across next Getdents); `.` / `..` filter happens in the parser, not the worker.
-- `internal/walk/linux/statx.go` — `statxMask` is the union of fields Phase 1+2+3 actually consume (smaller than `STATX_BASIC_STATS | STATX_BLOCKS` by omitting times/uid/gid); `statxFileInfo` adapter implements only methods that `classifyKind`/`entryBytes` call, with `ModTime()` panic to catch contract drift; `statInfo` is linux-walker-local (not exported) because the stdlib walker has its own `statInfo` taking `fs.FileInfo`.
-- `internal/walk/linux/walker.go` — per-worker reusable buffers (getdentsBuf + statxBuf) live on the goroutine stack frame, allocated once on `workerLoop` entry; intentional duplication of `handleOpenErr` / `handleReaddirErr` / `classifyMetadataErr` / `pushSubdirs` / `sendBatch` / `classifyKind` / `buildEntry` / `entryBytes` / `dirBytes` / `isPermDenied` / `isNotFound` / `emitBrokenSymlinkErr` / `isCycle` between stdlib and linux walker — conformance tests are the regression gate; `O_NOFOLLOW` on dir open is belt-and-suspenders; cancellation check inside `parseDirents` callback so huge dirs respond to cancel without finishing parsing first.
-- `cmd/dude/walker_linux.go` / `walker_other.go` — build-tag wall around `internal/walk/linux` import; `linuxWalkerAvailable()` is the runtime guard; `errLinuxUnavailable` is the non-linux sentinel.
+- `internal/walk/linux/statx.go` — `statxMask` is the union of fields Phase 1+2+3 actually consume (smaller than `STATX_BASIC_STATS | STATX_BLOCKS` by omitting times/uid/gid); **post-call `stx_mask` validation** against `requiredStatxFields` (statx(2) may clear bits on success on unusual filesystems — we return `errStatxIncomplete` rather than silently trusting zero-valued accounting fields); `statxFileInfo` adapter implements only methods that `classifyKind`/`entryBytes` call, with `ModTime()` panic to catch contract drift; `statInfo` is linux-walker-local (not exported) because the stdlib walker has its own `statInfo` taking `fs.FileInfo`.
+- `internal/walk/linux/walker.go` — per-worker reusable buffers (getdentsBuf + statxBuf) allocated once on `workerLoop` entry and reused across every directory (Go's escape analysis decides stack-vs-heap; the contract is once-per-worker, not "stack-resident"); intentional duplication of `handleOpenErr` / `handleReaddirErr` / `classifyMetadataErr` / `pushSubdirs` / `sendBatch` / `classifyKind` / `buildEntry` / `entryBytes` / `dirBytes` / `isPermDenied` / `isNotFound` / `emitBrokenSymlinkErr` / `isCycle` between stdlib and linux walker — conformance tests are the regression gate; **`O_NOFOLLOW` is deliberately omitted** from the dir open so symlink-to-dir DirJobs walk the target (the entry-level resolver already validated the kind); cancellation check inside `parseDirents` callback so huge dirs respond to cancel without finishing parsing first; malformed-dirent path bumps `Other` exactly once via `handleReaddirErr`'s default classifier (not at the parse site).
+- `cmd/dude/walker_linux.go` / `walker_other.go` — build-tag wall around `internal/walk/linux` import; `linuxWalkerAvailable()` is the runtime guard; the non-linux constructor returns `nil` (callers MUST check `linuxWalkerAvailable()` first, but in practice `resolveWalker` in main.go is the user-facing gate that rejects `--walker=linux` at flag-validation time).
 - `cmd/dude/main.go` — `resolveWalker` runs at validation time so the resolved name is stable for the rest of `runDude`; `--walker=linux` on non-linux exits 1 at validation, never reaches dispatch.
 - `bench/walker_bench_test.go` — build-tagged `//go:build linux && benchwalk` so CI doesn't run benchmarks; bench tree cached under `$BENCH_TMP` to amortize generation cost; `b.ReportAllocs()` surfaces the per-entry allocation profile.
 
