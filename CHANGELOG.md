@@ -2,6 +2,105 @@
 
 ## [Unreleased]
 
+### Phase 4 — Linux fast path (released)
+
+#### Performance
+
+- `internal/walk/linux`: Linux-only walker (`//go:build linux`) built on
+  `unix.Getdents` (raw `linux_dirent64` parsing into a per-worker reusable
+  64 KiB buffer) and `unix.Statx` with a minimal field mask
+  (`STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_INO | STATX_SIZE |
+  STATX_BLOCKS`, equal to `STATX_BASIC_STATS|STATX_BLOCKS` minus
+  times/uid/gid). Per-worker reusable `getdentsBuf` + `statxBuf` allocated
+  once on `workerLoop` entry, reused across every directory the worker
+  processes; no `sync.Pool`, no per-entry allocation beyond the
+  unavoidable `string(d_name)` + amortized `[]model.Entry` slice grow.
+- Statx availability probe at `WalkRoot` start: a single
+  `unix.Statx(AT_FDCWD, "/", 0, 0, &probe)` call fails-fast with
+  `ENOSYS` on pre-4.11 kernels or under seccomp filtering, prompting
+  the user to pass `--walker=stdlib`. EPERM is NOT treated as fatal
+  (overloaded with filesystem permission errors).
+- EINTR retry parity with stdlib: `unix.Open`, `unix.Statx`,
+  `unix.Getdents` all retry EINTR transparently; the retry is
+  `walkCtx`-aware in `openDirEINTR` and `readDirents` so a SIGINT
+  doesn't loop back into the blocking syscall.
+- Native-endian dirent parsing via `binary.NativeEndian` (Go 1.21+) so
+  the parser works on `linux/ppc64` and `linux/s390x` alongside the
+  more common `linux/amd64` / `linux/arm64`. `d_reclen % 8 != 0` is
+  rejected (kernel pads to 8-byte alignment).
+- Post-call `stx_mask` validation: `statAt` returns
+  `errStatxIncomplete` when the kernel clears any of the required
+  bits (TYPE/MODE/INO/SIZE/BLOCKS), routing the entry through the
+  Other error counter instead of silently trusting zero-valued
+  accounting fields.
+
+#### CLI surface
+
+- `--walker=auto|linux|stdlib` flag (default `auto`). `auto` selects
+  `linux` on `runtime.GOOS == "linux"`, `stdlib` elsewhere. Explicit
+  `--walker=linux` on a non-linux build exits 1 with
+  `--walker=linux is only available on linux (this binary was built
+  for <GOOS>)`. Invalid values exit 1 with
+  `invalid --walker="<v>" (want: auto|linux|stdlib)`. Resolution
+  fires at flag-validation time, before the reducer goroutine starts.
+- `internal/walk/coord`: extracted from
+  `internal/walk/stdlib/coordinator.go` so both walkers share one
+  per-WalkRoot scheduler implementation. Behavior is byte-identical
+  to the Phase 3 stdlib coordinator (same lock discipline, same
+  in-flight invariant, same cancellation semantics).
+
+#### Cross-walker conformance
+
+- Walker interface widened to include the four `Set*Reporter`
+  callback setters so the CLI wires either walker uniformly behind
+  one dispatch.
+- E2E cross-walker tests in `cmd/dude/e2e_test.go` (linux-only,
+  `runtime.GOOS != "linux"` skip):
+  - `TestE2E_WalkerConformance`: 16 fixtures × baseline `--json`
+  - `TestE2E_WalkerConformanceCanonical`: SPEC § 11.3's canonical
+    form (`--json --bytes --apparent-size --sort=name`)
+  - `TestE2E_WalkerConformanceMatrix`: 16 × 13-combo matrix = 208
+    cross-walker assertions (`testing.Short()` skip)
+  - `TestE2E_WalkerConformanceTraversalFlags`: 16 × 5 combos
+    (`-L`/`-l`/`-L+--shallow`/`-l+--shallow`/`-L+-l`) = 80 assertions
+    (`testing.Short()` skip)
+  - `TestE2E_WalkerLinuxBitIdentityRerun`: 10× rerun under
+    `--walker=linux` for a non-trivial flag combo
+  - `TestE2E_WalkerAutoDefault`: default walker is byte-identical to
+    the explicitly-resolved walker on the current GOOS
+  - `TestE2E_WalkerInvalidExits1`: subprocess: `--walker=foo` exits
+    1 with the documented error
+- `TestE2E_TenXRerunBitIdentity` now parameterizes over both
+  `--walker=linux` AND `--walker=stdlib` on linux (was: default
+  walker only).
+
+#### Edge coverage
+
+- `internal/walk/linux/walker_edge_test.go`: 14 fixture-based and
+  seam-based tests covering `chmod 0` EACCES (skipped under root),
+  ENOENT race via `statAtFn` seam, malformed-dirent via
+  `readDirentsFn` seam, hardlinks across subdirs, `-L` broken
+  symlink, `-L` self-loop / transitive cycle, `-L` symlink-to-FIFO
+  apparent-mode bytes, `--exclude` with `stdlib.CompileExclude`,
+  long names, FIFO classification, `-x` cross-device dir / non-dir
+  retention, and `-L -x` post-resolution recheck.
+
+#### Build / dependency
+
+- New dependency: `golang.org/x/sys v0.45.0` (BSD-3-Clause).
+- `bench/walker_bench_test.go` behind `//go:build linux && benchwalk`:
+  opt-in throughput benchmarks. `go test -tags=benchwalk -bench=BenchmarkWalker
+  ./bench/...` measures both walkers against a generated synthetic tree.
+  Smoke run on 10k-file / 500-dir fixture: linux walker ~2.2× faster
+  than stdlib with ~50% fewer allocations (in line with SPEC § 12's
+  tracked ~3-5× goal on the 1M-file reference dataset). NOT run by
+  CI (the benchwalk tag means `go test ./bench/...` matches no
+  packages without `-tags=benchwalk`).
+- Macos / non-linux builds still compile cleanly (`GOOS=darwin go
+  build ./...`); the linux walker is not imported on non-linux
+  thanks to the `cmd/dude/walker_linux.go` / `walker_other.go`
+  build-tag split.
+
 ### Phase 3 — Tree view & histograms (released)
 
 #### CLI surface

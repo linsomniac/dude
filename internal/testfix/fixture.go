@@ -1,3 +1,5 @@
+//go:build unix
+
 // Package testfix is the Phase 1 fixture generator: declarative Spec
 // values are materialized on disk via Build, and a parallel Oracle
 // computes the expected per-row + per-section + total bytes by hand —
