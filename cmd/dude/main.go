@@ -322,15 +322,34 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 			// Unreachable on the happy path — resolveWalker rejects
 			// --walker=linux on non-linux at flag-validation time.
 			// Defensive check in case a future refactor bypasses
-			// validation.
+			// validation. Close sink + wait for reducer so the
+			// reducer goroutine drains before we exit (otherwise
+			// it'd block forever on the still-open sink).
 			err := fmt.Errorf("--walker=linux is not built into this binary")
+			close(sink)
+			<-reducerDone
+			if prog != nil {
+				prog.Stop()
+			}
 			cw.Errf("%s", err.Error())
 			return &exitCodeError{code: 1, err: err}
 		}
 		walker = newLinuxWalker()
-	default:
-		// "stdlib" (the only other resolved value).
+	case "stdlib":
 		walker = stdlib.NewWalker()
+	default:
+		// Unreachable — resolveWalker validates above. Surface as an
+		// internal error rather than silently treating any value as
+		// stdlib. Same sink-close + reducer-drain ritual as the
+		// defensive linux branch.
+		err := fmt.Errorf("internal error: unresolved walker %q", resolvedWalker)
+		close(sink)
+		<-reducerDone
+		if prog != nil {
+			prog.Stop()
+		}
+		cw.Errf("%s", err.Error())
+		return &exitCodeError{code: 1, err: err}
 	}
 	walker.SetPermReporter(cw.ReportPerm)
 	walker.SetVerboseLogger(func(path string, err error) {

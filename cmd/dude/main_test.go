@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -1302,7 +1301,9 @@ func TestInvalidProgressValueExitsOne(t *testing.T) {
 	}
 }
 
-// PHASE_4.md § 4.8: --walker flag parse + validation + resolution.
+// PHASE_4.md § 4.8: --walker flag parse + invalid-value rejection. The
+// platform-independent tests for resolveWalker / linuxWalkerAvailable
+// live in resolve_walker_test.go so they compile and run on every GOOS.
 
 func TestWalkerFlagParses(t *testing.T) {
 	cases := []struct {
@@ -1340,52 +1341,14 @@ func TestWalkerFlagInvalid(t *testing.T) {
 	if code != 1 {
 		t.Errorf("exit=%d; want 1", code)
 	}
-	if !strings.Contains(stderr.String(), `invalid --walker="foo"`) {
-		t.Errorf("stderr missing invalid-walker message; got: %q", stderr.String())
+	// PHASE_4.md § 4.8 documents the exact error text. Assert both the
+	// invalid-value prefix and the (want: auto|linux|stdlib) suffix.
+	stderrStr := stderr.String()
+	if !strings.Contains(stderrStr, `invalid --walker="foo"`) {
+		t.Errorf("stderr missing invalid-walker prefix; got: %q", stderrStr)
 	}
-}
-
-func TestWalkerAutoResolves(t *testing.T) {
-	got, err := resolveWalker("auto")
-	if err != nil {
-		t.Fatalf("err: %v", err)
-	}
-	want := "stdlib"
-	if runtime.GOOS == "linux" {
-		want = "linux"
-	}
-	if got != want {
-		t.Errorf("resolveWalker(auto) on %s = %q; want %q", runtime.GOOS, got, want)
-	}
-}
-
-func TestWalkerLinuxOnNonLinux(t *testing.T) {
-	if runtime.GOOS == "linux" {
-		t.Skip("skipping non-linux check on linux")
-	}
-	_, err := resolveWalker("linux")
-	if err == nil {
-		t.Fatal("err = nil; want platform-mismatch error")
-	}
-	if !strings.Contains(err.Error(), "only available on linux") {
-		t.Errorf("err = %v; want 'only available on linux'", err)
-	}
-}
-
-func TestWalkerStdlibAlways(t *testing.T) {
-	got, err := resolveWalker("stdlib")
-	if err != nil {
-		t.Fatalf("err: %v", err)
-	}
-	if got != "stdlib" {
-		t.Errorf("got %q; want stdlib", got)
-	}
-}
-
-func TestNewLinuxWalkerAvailability(t *testing.T) {
-	want := runtime.GOOS == "linux"
-	if linuxWalkerAvailable() != want {
-		t.Errorf("linuxWalkerAvailable() = %v; want %v on %s", linuxWalkerAvailable(), want, runtime.GOOS)
+	if !strings.Contains(stderrStr, "(want: auto|linux|stdlib)") {
+		t.Errorf("stderr missing (want: auto|linux|stdlib) suffix; got: %q", stderrStr)
 	}
 }
 
