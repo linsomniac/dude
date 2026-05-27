@@ -593,5 +593,26 @@ func TestExcludeDoubleStarDropsSubtree(t *testing.T) {
 	}
 }
 
+// TestOneFSFlagParse: -x is accepted and produces no parse error against
+// a real path. The injected-stat -x semantics are covered in
+// internal/walk/stdlib/walker_test.go (TestWalker_OneFS_SkipsCrossDevDir);
+// at the CLI level we just verify the flag plumbs through without
+// causing a crash or spurious exit on a same-fs tree.
+func TestOneFSFlagParse(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"-x", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Errorf("exit=%d stderr=%s", code, stderr.String())
+	}
+	// Output should include the file.
+	if !strings.Contains(stdout.String(), "/f") {
+		t.Errorf("-x dropped same-fs content; got:\n%s", stdout.String())
+	}
+}
+
 // Compile-time check that the test helpers are unexported but reachable.
 var _ io.Writer = (*failWriter)(nil)

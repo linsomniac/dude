@@ -88,7 +88,7 @@ func (w *Walker) WalkRoot(ctx context.Context, opts model.WalkOptions, root mode
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			w.workerLoop(walkCtx, opts, coord, sink)
+			w.workerLoop(walkCtx, opts, coord, sink, root.Dev)
 		}()
 	}
 	wg.Wait()
@@ -105,13 +105,13 @@ func (w *Walker) WalkRoot(ctx context.Context, opts model.WalkOptions, root mode
 	return nil
 }
 
-func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, coord *coordinator, sink chan<- model.ReducerInput) {
+func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, coord *coordinator, sink chan<- model.ReducerInput, rootDev uint64) {
 	for {
 		job, ok := coord.Pop()
 		if !ok {
 			return
 		}
-		w.processJob(walkCtx, opts, coord, sink, job)
+		w.processJob(walkCtx, opts, coord, sink, job, rootDev)
 		coord.Done()
 	}
 }
@@ -125,7 +125,7 @@ func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, coo
 // walkCtx.Done() so a stalled reducer + cancellation drains in bounded time
 // (PHASE_1.md § 4.4 sink-send protocol; tested by
 // TestCoordinatorFullSinkCancelBoundedDrain).
-func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coord *coordinator, sink chan<- model.ReducerInput, job model.DirJob) {
+func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coord *coordinator, sink chan<- model.ReducerInput, job model.DirJob, rootDev uint64) {
 	isRoot := job.Depth == 0
 
 	// Step 1: open the directory.
@@ -157,16 +157,26 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 				w.classifyMetadataErr(childPath, lerr, &runningErrs)
 				continue
 			}
+			// PHASE_2.md § 4.2.4 step 2: --one-file-system check.
+			// Directories with st_dev != rootDev are silently dropped
+			// (SPEC § 3.6 / § 10 — no error counter, no verbose log).
+			// Non-directory cross-fs entries are still accounted.
+			kind := classifyKind(fi)
+			if opts.OneFS && kind == model.KindDir {
+				entryDev, _, _, _, _ := statInfo(fi)
+				if entryDev != rootDev {
+					continue
+				}
+			}
 			// PHASE_2.md § 4.2.4 step 3: --exclude check (after Lstat,
-			// before kind-specific accounting/queuing). Both basename
-			// and root-relative path are tested.
+			// after -x, before kind-specific accounting/queuing). Both
+			// basename and root-relative path are tested.
 			if opts.Excludes != nil {
 				childRel := filepath.Join(job.RelPath, de.Name())
 				if opts.Excludes.Match(childRel, de.Name()) {
 					continue
 				}
 			}
-			kind := classifyKind(fi)
 			if kind == model.KindDir {
 				dev, ino, _, rawBlocks, _ := statInfo(fi)
 				pending = append(pending, model.DirJob{

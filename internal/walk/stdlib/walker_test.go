@@ -1062,6 +1062,92 @@ func TestWalkerExcludeOrderingAfterLstat(t *testing.T) {
 	}
 }
 
+// TestWalker_OneFS_SkipsCrossDevDir: a directory entry whose injected
+// Lstat returns a different Dev than the root is silently dropped (no
+// DirJob pushed). Non-directory entries with mismatched Dev are still
+// accounted. (PHASE_2.md § 4.2.2 / SPEC § 3.6 / § 10.)
+func TestWalker_OneFS_SkipsCrossDevDir(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/parent"
+	// root.Dev = 1. Children: ok (Dev=1, dir), foreign (Dev=2, dir),
+	// crossfile (Dev=2, file).
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {
+				{name: "ok", mode: fs.ModeDir | 0o755},
+				{name: "foreign", mode: fs.ModeDir | 0o755},
+				{name: "crossfile", mode: 0o644},
+			},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			"/parent/ok":        makeFakeDir("ok", 4096, 1, 100),
+			"/parent/foreign":   makeFakeDir("foreign", 4096, 2, 200),
+			"/parent/crossfile": makeFakeFile("crossfile", 50, 1, 2, 300),
+		},
+		// Subdir "ok" enumerates to nothing — needed because the walker
+		// will push it.
+		// Note: foreign should NEVER be enumerated (dropped by -x).
+	}
+	f.dirContents["/parent/ok"] = nil
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, OneFS: true}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// We expect 2 batches: /parent (with crossfile as a leaf, foreign
+	// dropped) and /parent/ok (empty subdir). foreign should never appear.
+	var parentBatch *model.DirBatch
+	var sawForeign bool
+	for i := range batches {
+		switch batches[i].DirPath {
+		case parent:
+			parentBatch = &batches[i]
+		case "/parent/foreign":
+			sawForeign = true
+		}
+	}
+	if sawForeign {
+		t.Errorf("-x failed: walker enumerated /parent/foreign (cross-fs dir should be dropped)")
+	}
+	if parentBatch == nil {
+		t.Fatalf("missing /parent batch; got %d batches", len(batches))
+	}
+	if parentBatch.SubdirCount != 1 {
+		t.Errorf("/parent SubdirCount=%d; want 1 (foreign dropped, only ok survives)", parentBatch.SubdirCount)
+	}
+	// crossfile (a non-dir entry with cross-Dev) IS still accounted.
+	var sawCrossfile bool
+	for _, e := range parentBatch.Entries {
+		if e.Name == "crossfile" {
+			sawCrossfile = true
+		}
+	}
+	if !sawCrossfile {
+		t.Errorf("-x dropped crossfile (a non-directory cross-fs entry); only directories should be dropped")
+	}
+	// Silent skip: no error counters bumped.
+	if parentBatch.Errs.PermDenied != 0 || parentBatch.Errs.NotFound != 0 || parentBatch.Errs.Other != 0 {
+		t.Errorf("-x bumped error counters: %+v; want zero (SPEC § 10 silent skip)", parentBatch.Errs)
+	}
+}
+
+// makeFakeDir produces a fakeFileInfo for a directory entry with the
+// given dev/ino/blocks. Mode is fs.ModeDir | 0o755.
+func makeFakeDir(name string, blocks int64, dev, ino uint64) *fakeFileInfo {
+	return &fakeFileInfo{
+		name: name,
+		size: 4096,
+		mode: fs.ModeDir | 0o755,
+		statSys: &syscall.Stat_t{
+			Dev:    fakeDev(dev),
+			Ino:    ino,
+			Nlink:  fakeNlink(2),
+			Blocks: blocks / 512,
+		},
+	}
+}
+
 func mergeLstats(a, b map[string]fs.FileInfo) map[string]fs.FileInfo {
 	out := make(map[string]fs.FileInfo, len(a)+len(b))
 	for k, v := range a {

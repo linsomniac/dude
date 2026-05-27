@@ -38,6 +38,7 @@ type runOpts struct {
 	reverse      bool
 	shallow      bool
 	exclude      []string
+	oneFS        bool
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -123,6 +124,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVarP(&rootOpts.reverse, "reverse", "r", false, "Reverse primary sort order")
 	rootCmd.Flags().BoolVar(&rootOpts.shallow, "shallow", false, "Don't roll up subdirectories")
 	rootCmd.Flags().StringArrayVar(&rootOpts.exclude, "exclude", nil, "Glob pattern; repeatable")
+	rootCmd.Flags().BoolVarP(&rootOpts.oneFS, "one-file-system", "x", false, "Skip subdirs on a different filesystem")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -175,6 +177,7 @@ func runDude(args []string, out outputs) error {
 	walkOpts := model.WalkOptions{
 		Workers:      rootOpts.workers,
 		ApparentSize: rootOpts.apparentSize,
+		OneFS:        rootOpts.oneFS,
 	}
 	// CompileExclude returns a typed nil *CompiledExclude when the
 	// pattern list is empty; assigning it to an ExcludeMatcher
