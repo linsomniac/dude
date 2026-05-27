@@ -48,13 +48,13 @@ func Probe() bool {
 		Out:      &out,
 		UserData: 1,
 	}
-	if _, err := r.SubmitStatxBatch([]StatxRequest{req}); err != nil {
+	if err := r.SubmitStatxBatch([]StatxRequest{req}); err != nil {
 		return false
 	}
 	var ok bool
 	r.ReapCompletions(func(cqe CQE) bool {
 		ok = cqe.Res == 0
-		return false // stop after the first CQE
+		return true // drain the (single) CQE so the ring is clean
 	})
 	return ok
 }

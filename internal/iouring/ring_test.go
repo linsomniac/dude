@@ -132,12 +132,8 @@ func TestStatxBatchHappyPath(t *testing.T) {
 		}
 	}
 
-	n, err := r.SubmitStatxBatch(reqs)
-	if err != nil {
+	if err := r.SubmitStatxBatch(reqs); err != nil {
 		t.Fatalf("SubmitStatxBatch: %v", err)
-	}
-	if n < 10 {
-		t.Fatalf("SubmitStatxBatch reported %d completions; want >= 10", n)
 	}
 
 	seen := make(map[uint64]CQE, 10)
@@ -201,7 +197,7 @@ func TestStatxBatchSubmitIsBlocking(t *testing.T) {
 	}
 
 	start := time.Now()
-	if _, err := r.SubmitStatxBatch([]StatxRequest{req}); err != nil {
+	if err := r.SubmitStatxBatch([]StatxRequest{req}); err != nil {
 		t.Fatalf("SubmitStatxBatch: %v", err)
 	}
 	elapsed := time.Since(start)
@@ -216,11 +212,58 @@ func TestStatxBatchSubmitIsBlocking(t *testing.T) {
 	var seen CQE
 	r.ReapCompletions(func(c CQE) bool {
 		seen = c
-		return false
+		return true // drain
 	})
 	if seen.UserData != 42 || seen.Res != 0 {
 		t.Fatalf("seen = %+v; want UserData=42, Res=0", seen)
 	}
+}
+
+// TestStatxBatchRequiresCqDrain: submitting a second batch without
+// reaping CQEs from the first batch must fail with a descriptive
+// error (otherwise the kernel could satisfy the new wait with stale
+// CQEs). Phase 5 M2 codex finding #2.
+func TestStatxBatchRequiresCqDrain(t *testing.T) {
+	r, err := New(StatxBatchSize)
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+			t.Skipf("io_uring unavailable: %v", err)
+		}
+		t.Fatalf("New: %v", err)
+	}
+	defer r.Close()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	dirfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer unix.Close(dirfd)
+
+	pathBuf := [...]byte{'a', 0}
+	var out unix.Statx_t
+	req := StatxRequest{
+		Dirfd:    int32(dirfd),
+		Path:     &pathBuf[0],
+		Flags:    unix.AT_STATX_SYNC_AS_STAT | unix.AT_SYMLINK_NOFOLLOW,
+		Mask:     unix.STATX_BASIC_STATS,
+		Out:      &out,
+		UserData: 1,
+	}
+	if err := r.SubmitStatxBatch([]StatxRequest{req}); err != nil {
+		t.Fatalf("first SubmitStatxBatch: %v", err)
+	}
+	// Do NOT drain the CQ. Submit again; expect an error.
+	if err := r.SubmitStatxBatch([]StatxRequest{req}); err == nil {
+		t.Fatal("second SubmitStatxBatch returned nil; want CQ-not-drained error")
+	}
+	// Cleanup: drain so the t.Cleanup'd Close doesn't race kernel
+	// writes if the kernel hadn't quite finished (probably already
+	// done by now).
+	r.ReapCompletions(func(CQE) bool { return true })
 }
 
 // TestStatxBatchOnEnoent: submitting a statx for a nonexistent path
@@ -253,13 +296,13 @@ func TestStatxBatchOnEnoent(t *testing.T) {
 		Out:      &out,
 		UserData: 7,
 	}
-	if _, err := r.SubmitStatxBatch([]StatxRequest{req}); err != nil {
+	if err := r.SubmitStatxBatch([]StatxRequest{req}); err != nil {
 		t.Fatalf("SubmitStatxBatch: %v", err)
 	}
 	var seen CQE
 	r.ReapCompletions(func(c CQE) bool {
 		seen = c
-		return false
+		return true // drain
 	})
 	wantRes := -int32(unix.ENOENT)
 	if seen.Res != wantRes {
