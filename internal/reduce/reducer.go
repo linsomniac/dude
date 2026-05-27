@@ -323,6 +323,13 @@ func (r *Reducer) handleRootEntry(re model.RootEntry) {
 		r.leafInodes[di] = rec
 	}
 	rec.Sightings = append(rec.Sightings, model.LeafSighting{Leaf: leaf, RootIdx: re.Spec.Idx})
+
+	// Phase 2 progress hook: non-dir root operands count too.
+	// Without this, `dude --progress=always /path/to/file` would
+	// render `0 files · 0 B`.
+	if r.opts.Progress != nil {
+		r.opts.Progress.AddEntry(bytes)
+	}
 }
 
 // rootEntryBytes resolves the accounted bytes for a non-directory root in

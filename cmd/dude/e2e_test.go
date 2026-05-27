@@ -316,6 +316,46 @@ func TestE2E_QuietBeatsProgressAlways(t *testing.T) {
 	}
 }
 
+// TestE2E_VerboseBeatsProgressAlways: --verbose suppresses progress
+// even with --progress=always (SPEC § 6.7: "Also suppressed under
+// --verbose"). Per-entry logs would tear single-line redraws.
+func TestE2E_VerboseBeatsProgressAlways(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, stderr, code := runDudeBinary(ctx, t, "--verbose", "--progress=always", dir)
+	if code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+	if strings.Contains(stderr, "scanning:") {
+		t.Errorf("--verbose --progress=always emitted scanning line:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "\x1b[2K") {
+		t.Errorf("--verbose --progress=always emitted redraw escapes:\n%s", stderr)
+	}
+}
+
+// TestE2E_ProgressNeverSuppresses: --progress=never wins over any
+// implicit TTY detection.
+func TestE2E_ProgressNeverSuppresses(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, stderr, code := runDudeBinary(ctx, t, "--progress=never", dir)
+	if code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+	if strings.Contains(stderr, "scanning:") {
+		t.Errorf("--progress=never emitted scanning line:\n%s", stderr)
+	}
+}
+
 // TestE2E_ColorMatrix: subprocess-level color checks. The subprocess
 // runner pipes stdout to a buffer (genuinely non-TTY), so --color=auto
 // MUST yield plain output and --color=always MUST yield ANSI even on

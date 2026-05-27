@@ -66,3 +66,60 @@ func TestErrfAppendsNewline(t *testing.T) {
 		t.Errorf("Errf wrote %q; want \"err 7\\n\"", err.String())
 	}
 }
+
+// TestSetProgressGatedByTTY: SetProgress is a no-op when !isTTY unless
+// SetForceProgress(true) has been called.
+func TestSetProgressGatedByTTY(t *testing.T) {
+	var out, err bytes.Buffer
+	c := New(&out, &err, false, false)
+	c.SetProgress("scanning: 10 dirs")
+	if err.Len() != 0 {
+		t.Errorf("SetProgress wrote to non-TTY stderr without force: %q", err.String())
+	}
+	c.SetForceProgress(true)
+	c.SetProgress("scanning: 20 dirs")
+	if !strings.Contains(err.String(), "scanning: 20 dirs") {
+		t.Errorf("SetProgress after force missing payload: %q", err.String())
+	}
+	if !strings.Contains(err.String(), "\x1b[2K") {
+		t.Errorf("SetProgress missing clear-line escape: %q", err.String())
+	}
+}
+
+// TestProgressRedrawProtocol: an active progress line is wiped before
+// Errf, then restored after. This guarantees error output doesn't
+// torn-overlap with the progress line.
+func TestProgressRedrawProtocol(t *testing.T) {
+	var out, err bytes.Buffer
+	c := New(&out, &err, true, false) // isTTY=true
+	c.SetProgress("LINE-A")
+	c.Errf("error %d", 42)
+	got := err.String()
+	// Expected sequence: \r\x1b[2KLINE-A (set) → \r\x1b[2K (clear) →
+	// "error 42\n" → \r\x1b[2KLINE-A (restore).
+	want := []string{
+		"\r\x1b[2KLINE-A", // initial SetProgress
+		"\r\x1b[2K",       // clear before error
+		"error 42\n",      // error payload
+		"\r\x1b[2KLINE-A", // restore after error
+	}
+	for _, w := range want {
+		if !strings.Contains(got, w) {
+			t.Errorf("redraw protocol missing %q in:\n%q", w, got)
+		}
+	}
+}
+
+func TestClearProgressDropsRestoreCache(t *testing.T) {
+	var out, err bytes.Buffer
+	c := New(&out, &err, true, false)
+	c.SetProgress("LINE-A")
+	c.ClearProgress()
+	// After explicit ClearProgress, an Errf should NOT restore the line.
+	pre := err.Len()
+	c.Errf("post-clear")
+	got := err.String()[pre:]
+	if strings.Contains(got, "LINE-A") {
+		t.Errorf("Errf after ClearProgress restored stale line; got %q", got)
+	}
+}

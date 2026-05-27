@@ -6,6 +6,7 @@ package progress
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,9 +35,11 @@ type Progress struct {
 	errOther      atomic.Int64
 	currentPath   atomic.Pointer[string]
 
-	cw   ConsoleWriter
-	stop chan struct{}
-	done chan struct{}
+	cw       ConsoleWriter
+	stop     chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
+	started  atomic.Bool // set true by Start; Stop is a no-op when false
 }
 
 // New builds a Progress backed by cw. Counters start at zero; the
@@ -92,23 +95,33 @@ func (p *Progress) Start() {
 	if p == nil {
 		return
 	}
+	p.started.Store(true)
 	go p.run()
 }
 
 // Stop signals the ticker to exit and waits for it. MUST be called
 // before the renderer writes (the CLI calls Stop explicitly after
 // reducer.Run returns; the deferred Stop is belt-and-suspenders for
-// panics/early-exit). Idempotent.
+// panics/early-exit). Idempotent + concurrency-safe — multiple
+// goroutines may call Stop() and all will wait for the ticker to exit
+// before returning (sync.Once gates the close; every caller waits on
+// p.done).
+//
+// AIDEV-NOTE: an earlier select/close pattern was racy — two
+// concurrent callers could both pass the select and the second would
+// panic closing an already-closed channel; alternatively, a caller
+// arriving after another's close would return without waiting on
+// p.done, defeating the synchronization barrier semantics.
 func (p *Progress) Stop() {
 	if p == nil {
 		return
 	}
-	select {
-	case <-p.stop:
-		return // already stopped
-	default:
-		close(p.stop)
+	// Stop without a prior Start would block forever on p.done since
+	// run() never spawned. Make it a safe no-op.
+	if !p.started.Load() {
+		return
 	}
+	p.stopOnce.Do(func() { close(p.stop) })
 	<-p.done
 }
 

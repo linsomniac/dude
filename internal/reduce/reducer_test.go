@@ -282,6 +282,84 @@ func TestReducerShallowSkipsRollup(t *testing.T) {
 	}
 }
 
+// fakeProgress captures per-call counts so the reducer's Phase A hook
+// can be unit-tested without dragging in the real ticker.
+type fakeProgress struct {
+	entries      int
+	entryBytes   int64
+	errs         int
+	dirs         int
+	currentPaths []string
+}
+
+func (f *fakeProgress) AddEntry(bytes int64) {
+	f.entries++
+	f.entryBytes += bytes
+}
+func (f *fakeProgress) AddErrs(_ model.ErrCounts) { f.errs++ }
+func (f *fakeProgress) AddDir(path string) {
+	f.dirs++
+	f.currentPaths = append(f.currentPaths, path)
+}
+
+// TestReducerProgressHookDispatch: AddEntry/AddErrs/AddDir are called
+// from Phase A. AddEntry fires per entry (including the synthetic
+// RootEntry path); AddErrs fires only when batch.Errs is non-zero;
+// AddDir fires only on Continued:false batches.
+func TestReducerProgressHookDispatch(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+		{Operand: "/f", Spec: model.RootSpec{Path: "/f", Idx: 1, Dev: 1, Ino: 200, Blocks: 50, Size: 50, Kind: model.KindFile}},
+	}
+	batches := []model.ReducerInput{
+		// Two batches for /r: a Continued:true with 2 entries + zero
+		// errs (AddDir should NOT fire here), then a Continued:false
+		// with 1 entry + Errs{PermDenied:1} (AddDir + AddErrs both
+		// fire).
+		model.DirBatch{
+			DirPath: "/r", DirDev: 1, DirIno: 100, DirBytes: 4096,
+			RootIdx: 0, Depth: 0, Continued: true,
+			Entries: []model.Entry{
+				{Name: "a", Kind: model.KindFile, Dev: 1, Ino: 300, Bytes: 10},
+				{Name: "b", Kind: model.KindFile, Dev: 1, Ino: 301, Bytes: 20},
+			},
+		},
+		model.DirBatch{
+			DirPath: "/r", DirDev: 1, DirIno: 100, DirBytes: 4096,
+			RootIdx: 0, Depth: 0, Continued: false,
+			Entries: []model.Entry{
+				{Name: "c", Kind: model.KindFile, Dev: 1, Ino: 302, Bytes: 30},
+			},
+			Errs: model.ErrCounts{PermDenied: 1},
+		},
+		// RootEntry: the file-as-operand path. handleRootEntry must
+		// also call AddEntry (codex M9 finding 1 regression).
+		model.RootEntry{Spec: roots[1].Spec},
+	}
+	fp := &fakeProgress{}
+	feed(t, reduce.ReducerOptions{RenderDepth: 1, Progress: fp}, roots, batches)
+	// 3 entries from DirBatches + 1 from RootEntry = 4.
+	if fp.entries != 4 {
+		t.Errorf("AddEntry calls = %d; want 4 (3 DirBatch entries + 1 RootEntry)", fp.entries)
+	}
+	// 10 + 20 + 30 = 60 from dir batches; +50 from root file = 110.
+	if fp.entryBytes != 110 {
+		t.Errorf("AddEntry total bytes = %d; want 110", fp.entryBytes)
+	}
+	// AddErrs fired exactly once (the Continued:false batch had
+	// PermDenied=1; the Continued:true had zero errs).
+	if fp.errs != 1 {
+		t.Errorf("AddErrs calls = %d; want 1 (only the non-zero batch)", fp.errs)
+	}
+	// AddDir fired exactly once (only on the final Continued:false batch).
+	if fp.dirs != 1 {
+		t.Errorf("AddDir calls = %d; want 1 (only the final batch)", fp.dirs)
+	}
+	if len(fp.currentPaths) != 1 || fp.currentPaths[0] != "/r" {
+		t.Errorf("AddDir paths = %v; want [/r]", fp.currentPaths)
+	}
+}
+
 func TestReducerEmptyDirCreatesDirNode(t *testing.T) {
 	roots := []reduce.RootDescriptor{
 		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},

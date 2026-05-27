@@ -292,7 +292,13 @@ func runDude(args []string, out outputs) error {
 				if !errors.Is(err, context.Canceled) {
 					close(sink)
 					<-reducerDone
-					_, _ = fmt.Fprintln(out.stderr, err.Error())
+					// Stop progress before the diagnostic so the line
+					// doesn't trail off into garbled stderr (PHASE_2.md
+					// § 4.6 redraw protocol).
+					if prog != nil {
+						prog.Stop()
+					}
+					cw.Errf("%s", err.Error())
 					return &exitCodeError{code: 1, err: err}
 				}
 			}
@@ -309,7 +315,10 @@ func runDude(args []string, out outputs) error {
 	close(sink)
 	<-reducerDone
 	if reduceErr != nil {
-		_, _ = fmt.Fprintln(out.stderr, reduceErr.Error())
+		if prog != nil {
+			prog.Stop()
+		}
+		cw.Errf("%s", reduceErr.Error())
 		return &exitCodeError{code: 1, err: reduceErr}
 	}
 
