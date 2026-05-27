@@ -14,23 +14,6 @@ const (
 	KindSpecial
 )
 
-// String returns a stable, lowercase identifier (also used as the JSON `kind`
-// field value).
-func (k EntryKind) String() string {
-	switch k {
-	case KindFile:
-		return "file"
-	case KindDir:
-		return "dir"
-	case KindSymlink:
-		return "symlink"
-	case KindSpecial:
-		return "special"
-	default:
-		return "unknown"
-	}
-}
-
 // Entry is one file/symlink/special child of a walked directory. Subdirs are
 // not emitted as Entry — they spawn new DirBatch values via DirJob recursion.
 // (SPEC § 8.)
@@ -69,14 +52,6 @@ type ErrCounts struct {
 	// Other is any other I/O error from open / readdir / lstat (surfaced as
 	// "· N other errors (use --verbose)" in the footer).
 	Other int
-}
-
-// Add adds o into c in place. Used by the walker to accumulate per-batch error
-// counts and by the reducer to roll up across batches.
-func (c *ErrCounts) Add(o ErrCounts) {
-	c.PermDenied += o.PermDenied
-	c.NotFound += o.NotFound
-	c.Other += o.Other
 }
 
 // DirBatch is one chunk of a directory's contents emitted by the walker on the
