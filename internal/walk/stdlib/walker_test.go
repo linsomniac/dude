@@ -339,6 +339,8 @@ type fakeFS struct {
 	dirReadErrAt map[string]int   // entry index (0-based) at which to return dirReadErr; 0 = first call returns 0 entries + err; N = entry N's batch ends with err
 	lstatFor     map[string]fs.FileInfo
 	lstatErr     map[string]error
+	statFor      map[string]fs.FileInfo // Phase 2: -L target resolution
+	statErr      map[string]error
 }
 
 type fakeEntry struct {
@@ -369,6 +371,16 @@ func (f *fakeFS) Lstat(path string) (fs.FileInfo, error) {
 		return fi, nil
 	}
 	return nil, &os.PathError{Op: "lstat", Path: path, Err: syscall.ENOENT}
+}
+
+func (f *fakeFS) Stat(path string) (fs.FileInfo, error) {
+	if err, ok := f.statErr[path]; ok {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if fi, ok := f.statFor[path]; ok {
+		return fi, nil
+	}
+	return nil, &os.PathError{Op: "stat", Path: path, Err: syscall.ENOENT}
 }
 
 type fakeHandle struct {
@@ -1229,6 +1241,254 @@ func TestWalker_OneFS_PerRootIsolation(t *testing.T) {
 	}
 	if !sawKeepB {
 		t.Errorf("second walk dropped keepB (same-dev should survive)")
+	}
+}
+
+// TestWalker_L_LeafSymlinkResolvedToTarget: under -L, a symlink-to-file
+// is replaced by its target's stat; the Entry's (Dev, Ino, Bytes) come
+// from the target, so multiple symlinks to the same target dedup via
+// leafInodes.
+func TestWalker_L_LeafSymlinkResolvedToTarget(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/p"
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {
+				{name: "link", mode: fs.ModeSymlink | 0o777},
+			},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			"/p/link": &fakeFileInfo{name: "link", size: 6, mode: fs.ModeSymlink | 0o777,
+				statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 999, Nlink: fakeNlink(1), Blocks: 1}},
+		},
+		statFor: map[string]fs.FileInfo{
+			"/p/link": makeFakeFile("target", 200, 8, 1, 42), // target dev=1 ino=42
+		},
+	}
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, FollowSymlinks: true}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batches) != 1 || len(batches[0].Entries) != 1 {
+		t.Fatalf("batches=%d entries=%d; want 1,1", len(batches), len(batches[0].Entries))
+	}
+	e := batches[0].Entries[0]
+	// Entry kind = target's kind (file), inode = target's, bytes = target's.
+	if e.Kind != model.KindFile {
+		t.Errorf("Kind=%v; want KindFile (target was followed)", e.Kind)
+	}
+	if e.Ino != 42 {
+		t.Errorf("Ino=%d; want 42 (target inode, not symlink's 999)", e.Ino)
+	}
+	if e.Bytes != 8*512 {
+		t.Errorf("Bytes=%d; want %d (target's blocks*512)", e.Bytes, 8*512)
+	}
+}
+
+// TestWalker_L_BrokenSymlinkErrf: -L target ENOENT → unconditional
+// `cannot access ...` via brokenSym callback + Other++ (NOT verbose-
+// gated). PHASE_2.md § 4.2.3 step 2.
+func TestWalker_L_BrokenSymlinkErrf(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/p"
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "broken", mode: fs.ModeSymlink | 0o777}},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			"/p/broken": &fakeFileInfo{name: "broken", size: 6, mode: fs.ModeSymlink | 0o777,
+				statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 999, Nlink: fakeNlink(1), Blocks: 1}},
+		},
+		statErr: map[string]error{"/p/broken": syscall.ENOENT},
+	}
+	var brokenCalls []string
+	var verboseCalls []string
+	w := newWalkerWithSource(f)
+	w.SetBrokenSymlinkReporter(func(p string) { brokenCalls = append(brokenCalls, p) })
+	w.SetVerboseLogger(func(p string, _ error) { verboseCalls = append(verboseCalls, p) })
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, FollowSymlinks: true}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(brokenCalls) != 1 || brokenCalls[0] != "/p/broken" {
+		t.Errorf("brokenCalls=%v; want [/p/broken]", brokenCalls)
+	}
+	if len(verboseCalls) != 0 {
+		t.Errorf("verboseCalls=%v; broken symlink should use the UNCONDITIONAL Errf channel, not verbose", verboseCalls)
+	}
+	if batches[0].Errs.Other != 1 {
+		t.Errorf("Errs.Other=%d; want 1 (broken -L symlink bumps Other)", batches[0].Errs.Other)
+	}
+	if len(batches[0].Entries) != 0 {
+		t.Errorf("Entries=%v; broken symlink should be dropped", batches[0].Entries)
+	}
+}
+
+// TestWalker_L_TargetEACCES: -L target stat returns EACCES →
+// sentinel + PermDenied++ (NOT Other). SPEC § 6.2 step 3.
+func TestWalker_L_TargetEACCES(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/p"
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "perm", mode: fs.ModeSymlink | 0o777}},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			"/p/perm": &fakeFileInfo{name: "perm", size: 6, mode: fs.ModeSymlink | 0o777,
+				statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 999, Nlink: fakeNlink(1), Blocks: 1}},
+		},
+		statErr: map[string]error{"/p/perm": syscall.EACCES},
+	}
+	var permCalls []string
+	w := newWalkerWithSource(f)
+	w.SetPermReporter(func(p string) { permCalls = append(permCalls, p) })
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, FollowSymlinks: true}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(permCalls) != 1 || permCalls[0] != "/p/perm" {
+		t.Errorf("permCalls=%v; want [/p/perm]", permCalls)
+	}
+	if batches[0].Errs.PermDenied != 1 {
+		t.Errorf("Errs.PermDenied=%d; want 1", batches[0].Errs.PermDenied)
+	}
+	if batches[0].Errs.Other != 0 {
+		t.Errorf("Errs.Other=%d; want 0 (EACCES should not bump Other)", batches[0].Errs.Other)
+	}
+}
+
+// TestWalker_L_DirSymlinkPushedAsSubdir: -L symlink-to-dir is enqueued
+// as a child DirJob with the resolved (dev, ino, blocks) but the
+// symlink path used as the user-visible Path.
+func TestWalker_L_DirSymlinkPushedAsSubdir(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/p"
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "link", mode: fs.ModeSymlink | 0o777}},
+			// The walker will enumerate /p/link (the symlink path) after
+			// resolving it to the target directory.
+			"/p/link": {{name: "child", mode: 0o644}},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			"/p/link": &fakeFileInfo{name: "link", size: 9, mode: fs.ModeSymlink | 0o777,
+				statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 999, Nlink: fakeNlink(1), Blocks: 1}},
+			"/p/link/child": makeFakeFile("child", 50, 1, 1, 123),
+		},
+		statFor: map[string]fs.FileInfo{
+			"/p/link": makeFakeDir("target", 4096, 1, 555), // target dir dev=1 ino=555
+		},
+	}
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, FollowSymlinks: true}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expect 2 batches: /p (with link as a subdir) and /p/link (with child).
+	var sawLinkSubdir bool
+	for _, b := range batches {
+		if b.DirPath == "/p/link" {
+			sawLinkSubdir = true
+			if b.DirIno != 555 {
+				t.Errorf("link subdir DirIno=%d; want 555 (target's inode)", b.DirIno)
+			}
+			if len(b.Entries) != 1 || b.Entries[0].Name != "child" {
+				t.Errorf("link subdir entries=%v; want [child]", b.Entries)
+			}
+		}
+	}
+	if !sawLinkSubdir {
+		t.Errorf("symlink-to-dir was not walked; -L missed dir resolution")
+	}
+}
+
+// TestWalker_L_CycleSilentSkip: -L symlink to a directory that is in
+// the ancestor stack triggers a silent skip + verbose log (SPEC § 6.2
+// "skipped with a --verbose note"). NO error counter bump.
+func TestWalker_L_CycleSilentSkip(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	// /r and /r/loop -> .. (cycle).
+	parent := "/r"
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "loop", mode: fs.ModeSymlink | 0o777}},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			"/r/loop": &fakeFileInfo{name: "loop", size: 1, mode: fs.ModeSymlink | 0o777,
+				statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 999, Nlink: fakeNlink(1), Blocks: 1}},
+		},
+		statFor: map[string]fs.FileInfo{
+			"/r/loop": makeFakeDir("r", 4096, 1, 1), // resolves back to /r itself (dev=1 ino=1)
+		},
+	}
+	var verboseCalls []string
+	w := newWalkerWithSource(f)
+	w.SetVerboseLogger(func(p string, _ error) { verboseCalls = append(verboseCalls, p) })
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, FollowSymlinks: true}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verbose log fires for the cycle skip.
+	var sawCycleLog bool
+	for _, p := range verboseCalls {
+		if p == "/r/loop" {
+			sawCycleLog = true
+		}
+	}
+	if !sawCycleLog {
+		t.Errorf("verboseCalls=%v; want /r/loop logged (cycle skip)", verboseCalls)
+	}
+	// NO error counter bump.
+	if batches[0].Errs.Other != 0 || batches[0].Errs.PermDenied != 0 || batches[0].Errs.NotFound != 0 {
+		t.Errorf("cycle silent-skip bumped error counters: %+v; want zero", batches[0].Errs)
+	}
+	// SubdirCount: 0 (loop not pushed).
+	if batches[0].SubdirCount != 0 {
+		t.Errorf("SubdirCount=%d; want 0 (cycle prevented push)", batches[0].SubdirCount)
+	}
+}
+
+// TestWalker_L_OneFSRecheckOnResolvedTarget: -L -x. A symlink resolves
+// to a directory on a different filesystem; the post-resolve -x check
+// must drop it (PHASE_2.md § 4.2.3 step 6.2).
+func TestWalker_L_OneFSRecheckOnResolvedTarget(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/p"
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "linkToForeign", mode: fs.ModeSymlink | 0o777}},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			// The symlink's own dev IS the rootDev (so Lstat-stage -x
+			// won't catch it; -L would dereference and the target is
+			// on a different fs).
+			"/p/linkToForeign": &fakeFileInfo{name: "linkToForeign", size: 5, mode: fs.ModeSymlink | 0o777,
+				statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 999, Nlink: fakeNlink(1), Blocks: 1}},
+		},
+		statFor: map[string]fs.FileInfo{
+			// Target is a dir on dev=99 (foreign).
+			"/p/linkToForeign": makeFakeDir("foreign", 4096, 99, 777),
+		},
+	}
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, FollowSymlinks: true, OneFS: true}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range batches {
+		if b.DirPath == "/p/linkToForeign" {
+			t.Errorf("-L -x: walker enumerated linkToForeign (resolved target is cross-fs; must be silently dropped)")
+		}
+	}
+	if batches[0].SubdirCount != 0 {
+		t.Errorf("SubdirCount=%d; want 0 (resolved-target -x dropped the symlink-to-foreign-dir)", batches[0].SubdirCount)
 	}
 }
 

@@ -26,20 +26,21 @@ import (
 
 // runOpts carries the parsed CLI flags into runDude.
 type runOpts struct {
-	bytesMode    bool
-	human        bool
-	si           bool
-	topN         int
-	apparentSize bool
-	jsonOutput   bool
-	workers      int
-	verbose      bool
-	sortKey      string
-	reverse      bool
-	shallow      bool
-	exclude      []string
-	oneFS        bool
-	countLinks   bool
+	bytesMode      bool
+	human          bool
+	si             bool
+	topN           int
+	apparentSize   bool
+	jsonOutput     bool
+	workers        int
+	verbose        bool
+	sortKey        string
+	reverse        bool
+	shallow        bool
+	exclude        []string
+	oneFS          bool
+	countLinks     bool
+	followSymlinks bool
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -127,6 +128,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().StringArrayVar(&rootOpts.exclude, "exclude", nil, "Glob pattern; repeatable")
 	rootCmd.Flags().BoolVarP(&rootOpts.oneFS, "one-file-system", "x", false, "Skip subdirs on a different filesystem")
 	rootCmd.Flags().BoolVarP(&rootOpts.countLinks, "count-links", "l", false, "Count each hardlink (no dedup)")
+	rootCmd.Flags().BoolVarP(&rootOpts.followSymlinks, "dereference", "L", false, "Follow symlinks (du -L)")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -166,7 +168,7 @@ func runDude(args []string, out outputs) error {
 	// Step 3 + 4: normalize and pre-stat each operand.
 	roots := make([]reduce.RootDescriptor, 0, len(args))
 	for i, op := range args {
-		rd, err := prepareOperand(op, i, rootOpts.apparentSize)
+		rd, err := prepareOperand(op, i, rootOpts.apparentSize, rootOpts.followSymlinks)
 		if err != nil {
 			_, _ = fmt.Fprintln(out.stderr, err.Error())
 			return &exitCodeError{code: 1, err: err}
@@ -177,9 +179,10 @@ func runDude(args []string, out outputs) error {
 	// Step 5: console writer, walker options.
 	cw := console.New(out.stdout, out.stderr, false /* isTTY: Phase 2 wires this */, rootOpts.verbose)
 	walkOpts := model.WalkOptions{
-		Workers:      rootOpts.workers,
-		ApparentSize: rootOpts.apparentSize,
-		OneFS:        rootOpts.oneFS,
+		Workers:        rootOpts.workers,
+		ApparentSize:   rootOpts.apparentSize,
+		OneFS:          rootOpts.oneFS,
+		FollowSymlinks: rootOpts.followSymlinks,
 	}
 	// CompileExclude returns a typed nil *CompiledExclude when the
 	// pattern list is empty; assigning it to an ExcludeMatcher
@@ -218,6 +221,9 @@ func runDude(args []string, out outputs) error {
 	walker.SetPermReporter(cw.ReportPerm)
 	walker.SetVerboseLogger(func(path string, err error) {
 		cw.ReportVerbose("walk error: %s: %v", path, err)
+	})
+	walker.SetBrokenSymlinkReporter(func(path string) {
+		cw.Errf("cannot access %s: No such file or directory\n", path)
 	})
 	for _, rd := range roots {
 		if ctx.Err() != nil {
@@ -314,8 +320,11 @@ func chooseUnitsMode(bytesMode, si bool) units.Mode {
 // AIDEV-NOTE: RequireDir captures the POSIX trailing-slash rule BEFORE
 // filepath.Clean strips it (SPEC § 6.3 v3.3 fix). Inputs like `file/`,
 // `file/.`, `file/..` must error with ENOTDIR even after Clean rewrites
-// them to a bare basename.
-func prepareOperand(operand string, idx int, apparent bool) (reduce.RootDescriptor, error) {
+// them to a bare basename. Under -L (followSymlinks=true), the operand
+// itself is dereferenced — a symlink-to-file root becomes that file
+// (SPEC § 3.4 / § 6.3 step 2 stat selector); a broken `-L` root exits 1
+// (root-stat failure per § 3.5 / § 6.3 step 4).
+func prepareOperand(operand string, idx int, apparent, followSymlinks bool) (reduce.RootDescriptor, error) {
 	requireDir := hasPosixDirRequiredSuffix(operand)
 
 	abs, err := filepath.Abs(operand)
@@ -324,15 +333,25 @@ func prepareOperand(operand string, idx int, apparent bool) (reduce.RootDescript
 	}
 	abs = filepath.Clean(abs)
 
-	fi, statErr := os.Lstat(abs)
+	// Under -L: use Stat (follow) directly. Otherwise: Lstat first,
+	// then optionally re-stat under the POSIX trailing-slash rule.
+	var (
+		fi      fs.FileInfo
+		statErr error
+	)
+	if followSymlinks {
+		fi, statErr = os.Stat(abs)
+	} else {
+		fi, statErr = os.Lstat(abs)
+	}
 	if statErr != nil {
 		return reduce.RootDescriptor{}, fmt.Errorf("operand %q: %w", operand, statErr)
 	}
 
 	// If RequireDir is set and the lstat'd object is a symlink, follow it
-	// once (SPEC § 6.3 step 2 selector). Phase 1 doesn't implement -L
-	// generally; this is the POSIX-trailing-slash special case.
-	if requireDir && fi.Mode()&fs.ModeSymlink != 0 {
+	// once (SPEC § 6.3 step 2 selector). Skipped under -L because Stat
+	// already followed. POSIX trailing-slash special case.
+	if !followSymlinks && requireDir && fi.Mode()&fs.ModeSymlink != 0 {
 		if fi2, e2 := os.Stat(abs); e2 == nil {
 			fi = fi2
 		} else {

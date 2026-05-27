@@ -25,9 +25,10 @@ const readDirBatchSize = 4096
 //
 // The zero value is not ready; use NewWalker.
 type Walker struct {
-	src     dirSource
-	perm    func(path string)            // optional: first-EACCES sentinel hook (SPEC § 6.9)
-	verbose func(path string, err error) // optional: per-path verbose logger for non-perm errors (SPEC § 10, --verbose)
+	src       dirSource
+	perm      func(path string)            // optional: first-EACCES sentinel hook (SPEC § 6.9)
+	verbose   func(path string, err error) // optional: per-path verbose logger for non-perm errors (SPEC § 10, --verbose)
+	brokenSym func(path string)            // optional: unconditional `cannot access X` for -L broken symlinks (PHASE_2.md § 4.2.3)
 }
 
 // NewWalker returns a Walker that uses real OS syscalls.
@@ -57,6 +58,15 @@ func (w *Walker) SetPermReporter(perm func(path string)) {
 // already has the perm sentinel + per-path verbose path. Safe to leave nil.
 func (w *Walker) SetVerboseLogger(verbose func(path string, err error)) {
 	w.verbose = verbose
+}
+
+// SetBrokenSymlinkReporter installs an UNCONDITIONAL stderr callback for
+// `-L` broken-symlink targets (SPEC § 3.6 / § 6.2 step 3 require a
+// user-visible message even without --verbose, matching `du -L`'s
+// `cannot access X: No such file or directory`). The CLI wires this to
+// ConsoleWriter.Errf. Safe to leave nil; the Other counter still bumps.
+func (w *Walker) SetBrokenSymlinkReporter(broken func(path string)) {
+	w.brokenSym = broken
 }
 
 // WalkRoot drains a single root operand into the sink. The caller owns and
@@ -169,16 +179,64 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 				}
 			}
 			// PHASE_2.md § 4.2.4 step 3: --exclude check (after Lstat,
-			// after -x, before kind-specific accounting/queuing). Both
-			// basename and root-relative path are tested.
+			// after -x, before -L target resolution). Both basename and
+			// root-relative path are tested.
 			if opts.Excludes != nil {
 				childRel := filepath.Join(job.RelPath, de.Name())
 				if opts.Excludes.Match(childRel, de.Name()) {
 					continue
 				}
 			}
+			// PHASE_2.md § 4.2.3 / § 4.2.4 step 4: -L target resolution.
+			// If FollowSymlinks and the entry is a symlink, Stat the
+			// target and use the resolved kind / metadata going forward.
+			if opts.FollowSymlinks && kind == model.KindSymlink {
+				targetFI, terr := w.src.Stat(childPath)
+				if terr != nil {
+					if isPermDenied(terr) {
+						// EACCES / EPERM on target stat: sentinel + PermDenied.
+						if w.perm != nil {
+							w.perm(childPath)
+						}
+						runningErrs.PermDenied++
+					} else if isNotFound(terr) {
+						// Broken symlink: unconditional `cannot access ...`
+						// per `du -L` / SPEC § 3.6 / § 6.2 step 3.
+						emitBrokenSymlinkErr(w, childPath)
+						runningErrs.Other++
+					} else {
+						runningErrs.Other++
+						if w.verbose != nil {
+							w.verbose(childPath, terr)
+						}
+					}
+					continue
+				}
+				// Substitute the target's stat for the symlink's. The
+				// user-visible path stays childPath (symlink path).
+				fi = targetFI
+				kind = classifyKind(fi)
+			}
 			if kind == model.KindDir {
 				dev, ino, _, rawBlocks, _ := statInfo(fi)
+				// -L re-check -x against the resolved target's dev
+				// (§ 4.2.3 step 6.2). The earlier -x check saw a
+				// symlink's own dev, not the target's.
+				if opts.FollowSymlinks && opts.OneFS && dev != rootDev {
+					continue
+				}
+				// -L cycle check: resolved (dev, ino) must not match
+				// any ancestor or the current job's own (§ 4.2.3 step
+				// 6.1). On match: silent skip + verbose log only (no
+				// counter bump per SPEC § 10).
+				if opts.FollowSymlinks {
+					if isCycle(job, dev, ino) {
+						if w.verbose != nil {
+							w.verbose(childPath, errDirectoryCycle)
+						}
+						continue
+					}
+				}
 				pending = append(pending, model.DirJob{
 					Path:    childPath,
 					RelPath: filepath.Join(job.RelPath, de.Name()),
@@ -197,7 +255,9 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 				})
 				continue
 			}
-			// Non-directory entry: build Entry and accumulate.
+			// Non-directory entry: build Entry and accumulate. Note:
+			// under -L, fi here is the TARGET's stat (file / symlink /
+			// special), so dedup keys off the target's (dev, ino).
 			entry := buildEntry(de.Name(), fi, kind, opts.ApparentSize)
 			working = append(working, entry)
 
@@ -502,6 +562,46 @@ func dirBytes(jobBlocks int64, apparent bool) int64 {
 
 func isPermDenied(err error) bool {
 	return errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, fs.ErrPermission)
+}
+
+func isNotFound(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, fs.ErrNotExist)
+}
+
+// errDirectoryCycle is the synthetic error passed to the verbose logger
+// when an `-L` symlink resolves to a directory already on the ancestor
+// stack. Not an actual syscall error — just a marker for the user-facing
+// log (SPEC § 6.2 / § 10 silent-skip semantics).
+var errDirectoryCycle = errors.New("directory cycle")
+
+// emitBrokenSymlinkErr emits the unconditional `cannot access X: No
+// such file or directory` message via w.perm's sibling channel (the
+// ConsoleWriter.Errf path). We reuse the perm callback's owner — the
+// CLI wires both perm and verbose through ConsoleWriter — by reaching
+// for `verbose` here actually goes to the verbose logger, which is
+// gated. The correct unconditional channel is the stderr path
+// configured by the CLI; in the walker's surface, that's NOT
+// SetVerboseLogger. Phase 2 adds an explicit broken-symlink callback
+// for the unconditional case (PHASE_2.md § 4.2.3 step 2).
+func emitBrokenSymlinkErr(w *Walker, path string) {
+	if w.brokenSym != nil {
+		w.brokenSym(path)
+	}
+}
+
+// isCycle reports whether (dev, ino) matches any ancestor on job's
+// recursion path OR the current job's own (dev, ino). The latter catches
+// self-loops like `/r/loop -> .` (SPEC § 6.2 v3.2 fix).
+func isCycle(job model.DirJob, dev, ino uint64) bool {
+	if dev == job.Dev && ino == job.Ino {
+		return true
+	}
+	for _, a := range job.Ancestors {
+		if a.Dev == dev && a.Ino == ino {
+			return true
+		}
+	}
+	return false
 }
 
 // Compile-time assertion that *Walker satisfies walk.Walker — without

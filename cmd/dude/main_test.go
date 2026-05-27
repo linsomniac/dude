@@ -657,5 +657,106 @@ func TestCountLinksFlagBypassesDedup(t *testing.T) {
 	}
 }
 
+// TestDereferenceFollowsRootSymlink: -L on a symlink-as-operand
+// dereferences once at the operand stage. Without -L the operand is a
+// symlink leaf (its own inode bytes); with -L it's the target file.
+func TestDereferenceFollowsRootSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "target"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (int64, int64, string) {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		if code := execute(args, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+			t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+		}
+		var doc struct {
+			Totals struct {
+				Bytes int64 `json:"bytes"`
+				Files int64 `json:"files"`
+			} `json:"totals"`
+			Sections []struct {
+				Kind string `json:"kind"`
+			} `json:"sections"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		kind := ""
+		if len(doc.Sections) > 0 {
+			kind = doc.Sections[0].Kind
+		}
+		return doc.Totals.Bytes, doc.Totals.Files, kind
+	}
+	linkPath := filepath.Join(dir, "link")
+	// Without -L: operand is the symlink (kind=symlink).
+	_, _, nokind := run("--json", "--bytes", "--apparent-size", linkPath)
+	if nokind != "symlink" {
+		t.Errorf("no -L: section.kind=%q; want symlink", nokind)
+	}
+	// With -L: operand becomes the target file (kind=file, bytes=100).
+	lbytes, lfiles, lkind := run("--json", "--bytes", "--apparent-size", "-L", linkPath)
+	if lkind != "file" {
+		t.Errorf("-L: section.kind=%q; want file (dereferenced)", lkind)
+	}
+	if lbytes != 100 {
+		t.Errorf("-L: Bytes=%d; want 100 (target's apparent size)", lbytes)
+	}
+	if lfiles != 1 {
+		t.Errorf("-L: Files=%d; want 1", lfiles)
+	}
+}
+
+// TestDereferenceBrokenRootSymlinkExitsOne: a broken -L root operand is
+// a fatal stat error (SPEC § 3.5 / § 6.3 step 4). du -L behaves the same.
+func TestDereferenceBrokenRootSymlinkExitsOne(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink("does-not-exist", filepath.Join(dir, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{"-L", filepath.Join(dir, "broken")}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Errorf("broken -L root: exit=%d; want 1", code)
+	}
+}
+
+// TestDereferenceInTreeBrokenSymlink: -L mid-walk broken symlink emits
+// `cannot access ...` on stderr unconditionally AND bumps Other (NOT
+// fatal). PHASE_2.md § 4.2.3 step 2.
+func TestDereferenceInTreeBrokenSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink("missing", filepath.Join(dir, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "real"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--json", "--bytes", "-L", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "cannot access") {
+		t.Errorf("missing 'cannot access' message on stderr (must be unconditional, not verbose-gated):\n%s", stderr.String())
+	}
+	var doc struct {
+		Totals struct {
+			OtherErrors int64 `json:"other_errors"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Totals.OtherErrors != 1 {
+		t.Errorf("Totals.OtherErrors=%d; want 1 (broken -L symlink bumps Other)", doc.Totals.OtherErrors)
+	}
+}
+
 // Compile-time check that the test helpers are unexported but reachable.
 var _ io.Writer = (*failWriter)(nil)
