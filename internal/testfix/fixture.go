@@ -46,6 +46,17 @@ type Spec struct {
 	// Specials are FIFOs (Phase 1 supports only FIFO; mkfifo is the
 	// portable unix mechanism). Skip on platforms without mkfifo.
 	Specials []SpecialSpec
+	// PostBuild runs after every File/Link/Hard/Special is materialized
+	// and after the oracle has been seeded from the on-disk walk. Used by
+	// fixtures that need to mutate state in a way the declarative Spec
+	// can't express (e.g., chmod 0 on a subdir). The hook must register
+	// any t.Cleanup it needs (no implicit restore by testfix).
+	//
+	// AIDEV-NOTE: PostBuild runs AFTER the on-disk walk that populates
+	// oracle.dirs, so chmod 0 on a subdir doesn't make the walker fail —
+	// the dir is captured first. The actual EACCES is encountered by the
+	// production walker invoked by the test.
+	PostBuild func(t *testing.T, root string, oracle *Oracle)
 }
 
 // DirSpec creates an empty directory at Path (relative to fixture root).
@@ -164,6 +175,10 @@ func (s *Spec) Build(t *testing.T) Built {
 		return nil
 	}); err != nil {
 		t.Fatalf("walk fixture: %v", err)
+	}
+
+	if s.PostBuild != nil {
+		s.PostBuild(t, root, oracle)
 	}
 
 	return Built{Root: root, Oracle: oracle}
@@ -875,4 +890,114 @@ func intToStr(n int) string {
 		n /= 10
 	}
 	return string(b[i:])
+}
+
+// NewBigDirSplit: ~9000 regular files in one dir. Exercises ≥2 mid-stream
+// DirBatch splits (4096-cap streaming per SPEC § 6.2 step 4). Confirms
+// ErrCounts reset between Continued: true batches and that the reducer
+// attaches all chunks of the same (RootIdx, DirPath) to the same DirNode
+// (PHASE_2.md § 4.11).
+func NewBigDirSplit() *Spec {
+	const n = 9000
+	files := make([]FileSpec, n)
+	for i := range files {
+		files[i] = FileSpec{
+			Path:  filepath.Join("big", "f"+intToStr(i)),
+			Bytes: []byte{0x00},
+		}
+	}
+	return &Spec{Name: "BigDirSplit", Files: files}
+}
+
+// NewUnreadableSubdir: a directory tree where one subdir is chmod 0o000.
+// Exercises SPEC § 6.2 step 1 EACCES path (ErrUnreadable: true, PermDenied=1,
+// the dir's row still appears with its pre-stat'd self-bytes).
+//
+// AIDEV-NOTE: skipped under euid==0 (root bypasses mode bits). The PostBuild
+// hook chmods AFTER the on-disk walk that seeds the oracle, so oracle.dirs
+// captures the dir's self-bytes; the production walker then encounters the
+// EACCES at run time. A t.Cleanup restores 0o755 so t.TempDir teardown
+// succeeds.
+func NewUnreadableSubdir() *Spec {
+	return &Spec{
+		Name: "UnreadableSubdir",
+		Dirs: []DirSpec{{Path: "ok"}, {Path: "locked"}},
+		Files: []FileSpec{
+			{Path: "ok/a", Bytes: []byte("ok-content")},
+			{Path: "locked/inside", Bytes: []byte("never-seen")},
+		},
+		PostBuild: func(t *testing.T, root string, oracle *Oracle) {
+			locked := filepath.Join(root, "locked")
+			if err := os.Chmod(locked, 0o000); err != nil {
+				t.Fatalf("chmod 000 %s: %v", locked, err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(locked, 0o755)
+			})
+		},
+	}
+}
+
+// NewSymlinkAsOperand: single symlink to a 100-byte regular file. Two
+// oracle predictions are relevant: (a) without -L, the operand is a
+// symlink leaf accounting its own (link-inode) bytes (Phase 1 behavior);
+// (b) with -L, the operand is the target's bytes (M7).
+func NewSymlinkAsOperand() *Spec {
+	return &Spec{
+		Name:  "SymlinkAsOperand",
+		Files: []FileSpec{{Path: "target", Bytes: make([]byte, 100)}},
+		Links: []LinkSpec{{Path: "link", Target: "target"}},
+	}
+}
+
+// NewSymlinkToDirTrailingSlash: /r/link -> d, plus /r/d/{f1,f2}. The
+// fixture mirrors SPEC § 6.3 step 2: when the operand has a trailing
+// slash AND Lstat reveals a symlink, a second Stat follows the link and
+// walks the target as a directory. The test harness passes operand
+// `<root>/link/` (with trailing slash).
+func NewSymlinkToDirTrailingSlash() *Spec {
+	return &Spec{
+		Name: "SymlinkToDirTrailingSlash",
+		Dirs: []DirSpec{{Path: "d"}},
+		Files: []FileSpec{
+			{Path: "d/f1", Bytes: []byte("file one bytes")},
+			{Path: "d/f2", Bytes: []byte("file two bytes")},
+		},
+		Links: []LinkSpec{{Path: "link", Target: "d"}},
+	}
+}
+
+// NewInTreeSymlinkNoFollow: /r/f (regular) + /r/link -> f, walking /r.
+// Without -L: both /r/f and /r/link appear; the symlink contributes its
+// own (link-inode) bytes, not the target's. With -L (M7): the link
+// resolves to f's inode, deduped via leafInodes.
+func NewInTreeSymlinkNoFollow() *Spec {
+	return &Spec{
+		Name:  "InTreeSymlinkNoFollow",
+		Files: []FileSpec{{Path: "f", Bytes: []byte("the target file content")}},
+		Links: []LinkSpec{{Path: "link", Target: "f"}},
+	}
+}
+
+// NewBrokenSymlinkInTree: /r/broken -> nonexistent. Without -L, fine —
+// the symlink itself is accounted, target never stat'd (SPEC § 3.6
+// "broken symlinks are fine"). With -L (M7): emits unconditional
+// `cannot access ...: No such file or directory` to stderr + Other++.
+func NewBrokenSymlinkInTree() *Spec {
+	return &Spec{
+		Name:  "BrokenSymlinkInTree",
+		Files: []FileSpec{{Path: "real", Bytes: []byte("real content")}},
+		Links: []LinkSpec{{Path: "broken", Target: "definitely-does-not-exist"}},
+	}
+}
+
+// NewFifoSpecial: a single FIFO at /r/pipe. SPEC § 3.1: disk mode →
+// st_blocks*512 (typically 0); apparent → 0. Skipped on platforms
+// without mkfifo.
+func NewFifoSpecial() *Spec {
+	return &Spec{
+		Name:     "FifoSpecial",
+		Specials: []SpecialSpec{{Path: "pipe"}},
+		Files:    []FileSpec{{Path: "regular", Bytes: []byte("regular contents")}},
+	}
 }

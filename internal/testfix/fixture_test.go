@@ -214,6 +214,141 @@ func TestEmptyTree(t *testing.T) {
 	}
 }
 
+// TestBigDirSplit: 9000 files in one dir; verify the reducer accounts
+// every entry once across multiple Continued:true batches.
+func TestBigDirSplit(t *testing.T) {
+	spec := testfix.NewBigDirSplit()
+	built := spec.Build(t)
+	pred := built.Oracle.Predict([]string{built.Root}, testfix.ModeDisk)
+	result := runDude(t, built.Root, []string{built.Root},
+		model.WalkOptions{Workers: 1},
+		reduce.ReducerOptions{RenderDepth: 1})
+	if result.Totals.Files != pred.Totals.Files {
+		t.Errorf("Totals.Files: actual=%d predicted=%d", result.Totals.Files, pred.Totals.Files)
+	}
+	if result.Totals.Files != 9000 {
+		t.Errorf("Files=%d; want 9000 (regression: split-batch streaming dropped or duplicated rows)", result.Totals.Files)
+	}
+}
+
+// TestUnreadableSubdir: chmod 0 subdir surfaces as PermDenied=1; the
+// dir's row still appears with its pre-stat'd self-bytes.
+func TestUnreadableSubdir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses chmod 0 — skip under euid=0")
+	}
+	spec := testfix.NewUnreadableSubdir()
+	built := spec.Build(t)
+	result := runDude(t, built.Root, []string{built.Root},
+		model.WalkOptions{Workers: 1},
+		reduce.ReducerOptions{RenderDepth: 1})
+	if result.Totals.PermDenied != 1 {
+		t.Errorf("PermDenied=%d; want 1", result.Totals.PermDenied)
+	}
+	// The locked subdir's DirNode should exist with self-bytes > 0 even
+	// though its contents are inaccessible.
+	var locked *model.DirNode
+	for _, c := range result.Roots[0].Node.Children {
+		if filepath.Base(c.Path) == "locked" {
+			locked = c
+			break
+		}
+	}
+	if locked == nil {
+		t.Fatal("locked subdir not present in result")
+	}
+	if locked.SelfBytes <= 0 {
+		t.Errorf("locked.SelfBytes=%d; want > 0 (pre-stat'd from parent)", locked.SelfBytes)
+	}
+}
+
+// TestSymlinkAsOperand: a symlink-as-operand in Phase 1 (no -L) accounts
+// for its own link-inode bytes, not the target's.
+func TestSymlinkAsOperand(t *testing.T) {
+	spec := testfix.NewSymlinkAsOperand()
+	built := spec.Build(t)
+	op := filepath.Join(built.Root, "link")
+	pred := built.Oracle.Predict([]string{op}, testfix.ModeDisk)
+	result := runDude(t, built.Root, []string{op},
+		model.WalkOptions{Workers: 1},
+		reduce.ReducerOptions{RenderDepth: 1})
+	if result.Totals.Bytes != pred.Totals.Bytes {
+		t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+	}
+	if result.Roots[0].Spec.Kind != model.KindSymlink {
+		t.Errorf("operand Kind=%v; want KindSymlink", result.Roots[0].Spec.Kind)
+	}
+}
+
+// TestInTreeSymlinkNoFollow: walking /r emits two leaf rows; total
+// equals their summed link/file inode bytes (no double-count).
+func TestInTreeSymlinkNoFollow(t *testing.T) {
+	spec := testfix.NewInTreeSymlinkNoFollow()
+	built := spec.Build(t)
+	pred := built.Oracle.Predict([]string{built.Root}, testfix.ModeDisk)
+	result := runDude(t, built.Root, []string{built.Root},
+		model.WalkOptions{Workers: 1},
+		reduce.ReducerOptions{RenderDepth: 1})
+	if result.Totals.Bytes != pred.Totals.Bytes {
+		t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+	}
+	if result.Totals.Files != pred.Totals.Files {
+		t.Errorf("Files: actual=%d predicted=%d (2 leaves expected: real file + symlink)",
+			result.Totals.Files, pred.Totals.Files)
+	}
+}
+
+// TestBrokenSymlinkInTree: without -L, the broken symlink is fine — its
+// own link-inode bytes are accounted; OtherErrors stays 0.
+func TestBrokenSymlinkInTree(t *testing.T) {
+	spec := testfix.NewBrokenSymlinkInTree()
+	built := spec.Build(t)
+	pred := built.Oracle.Predict([]string{built.Root}, testfix.ModeDisk)
+	result := runDude(t, built.Root, []string{built.Root},
+		model.WalkOptions{Workers: 1},
+		reduce.ReducerOptions{RenderDepth: 1})
+	if result.Totals.Bytes != pred.Totals.Bytes {
+		t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+	}
+	if result.Totals.OtherErrors != 0 {
+		t.Errorf("OtherErrors=%d; want 0 (broken symlink without -L is not an error)", result.Totals.OtherErrors)
+	}
+}
+
+// TestSymlinkToDirTrailingSlash: without -L, trailing-slash semantics
+// land at the operand stage — Phase 1's CLI prepareOperand follows the
+// symlink to its directory target and walks. We assert the underlying
+// fixture builds correctly. End-to-end trailing-slash semantics ride on
+// the cmd/dude e2e tests; here we just check the fixture is sane.
+func TestSymlinkToDirTrailingSlash_FixtureSanity(t *testing.T) {
+	spec := testfix.NewSymlinkToDirTrailingSlash()
+	built := spec.Build(t)
+	linkPath := filepath.Join(built.Root, "link")
+	fi, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", linkPath, err)
+	}
+	if fi.Mode()&modeSymlink == 0 {
+		t.Errorf("expected symlink at %s, got mode=%v", linkPath, fi.Mode())
+	}
+}
+
+// TestFifoSpecial: FIFO accounts at st_blocks*512 in disk mode (typically
+// 0) and 0 in apparent mode.
+func TestFifoSpecial(t *testing.T) {
+	spec := testfix.NewFifoSpecial()
+	built := spec.Build(t)
+	for _, mode := range []testfix.Mode{testfix.ModeDisk, testfix.ModeApparent} {
+		pred := built.Oracle.Predict([]string{built.Root}, mode)
+		result := runDude(t, built.Root, []string{built.Root},
+			model.WalkOptions{Workers: 1, ApparentSize: mode == testfix.ModeApparent},
+			reduce.ReducerOptions{RenderDepth: 1, ApparentSize: mode == testfix.ModeApparent})
+		if result.Totals.Bytes != pred.Totals.Bytes {
+			t.Errorf("mode=%v Bytes: actual=%d predicted=%d", mode, result.Totals.Bytes, pred.Totals.Bytes)
+		}
+	}
+}
+
 // TestFileAsOperand: a file used as a root operand.
 func TestFileAsOperand(t *testing.T) {
 	spec := testfix.NewFileAsOperand()
