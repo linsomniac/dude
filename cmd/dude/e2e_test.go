@@ -46,7 +46,16 @@ func TestMain(m *testing.M) {
 	defer os.RemoveAll(tmp)
 
 	dudeBinary = filepath.Join(tmp, "dude")
-	cmd := exec.Command("go", "build", "-o", dudeBinary, ".")
+	buildArgs := []string{"build"}
+	if e2eUringEnabled {
+		// PHASE_5.md M5: the production binary the e2e tests run
+		// must match the test binary's build tags so --io-uring /
+		// --walker=uring are available in the e2e cross-walker
+		// matrix when the test suite was compiled with -tags=uring.
+		buildArgs = append(buildArgs, "-tags=uring")
+	}
+	buildArgs = append(buildArgs, "-o", dudeBinary, ".")
+	cmd := exec.Command("go", buildArgs...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "go build:", err)
@@ -989,6 +998,44 @@ func TestE2E_HistogramOracleRoundTrip(t *testing.T) {
 // linux. The tests run BOTH walkers against the same fixtures and
 // assert stable-subset byte-identity (post-render.StripVolatile).
 
+// conformanceWalkers returns the list of walker names participating
+// in the M5 cross-walker conformance tests. Always includes "stdlib"
+// + "linux"; includes "uring" when the test binary was compiled with
+// -tags=uring (PHASE_5.md § 4.15).
+func conformanceWalkers() []string {
+	out := []string{"stdlib", "linux"}
+	if e2eUringEnabled {
+		out = append(out, "uring")
+	}
+	return out
+}
+
+// assertCrossWalkerBytIdentity runs `args` under every conformance
+// walker, strips volatile fields, and asserts every pair produces
+// byte-identical output. For 3 walkers this checks 3 pairs
+// (stdlib↔linux, stdlib↔uring, linux↔uring) via N-1 transitive
+// comparisons against the reference.
+func assertCrossWalkerByteIdentity(ctx context.Context, t *testing.T, label string, args ...string) {
+	t.Helper()
+	walkers := conformanceWalkers()
+	outputs := make(map[string][]byte, len(walkers))
+	for _, w := range walkers {
+		stdout, _, code := runWithWalker(ctx, t, w, args...)
+		if code != 0 {
+			t.Fatalf("%s: walker=%s exit=%d", label, w, code)
+		}
+		outputs[w] = stripVolatileOrFail(t, stdout, w)
+	}
+	ref := walkers[0]
+	for _, w := range walkers[1:] {
+		if !bytes.Equal(outputs[ref], outputs[w]) {
+			t.Errorf("%s: walker output divergence between %s and %s\n--- %s ---\n%s\n--- %s ---\n%s",
+				label, ref, w, ref, outputs[ref], w, outputs[w])
+			return
+		}
+	}
+}
+
 // runWithWalker is a convenience wrapper that prepends --walker=<w>
 // to args and runs dude in a subprocess.
 func runWithWalker(ctx context.Context, t *testing.T, walker string, args ...string) (stdout, stderr []byte, exit int) {
@@ -1007,9 +1054,10 @@ func stripVolatileOrFail(t *testing.T, raw []byte, label string) []byte {
 	return s
 }
 
-// TestE2E_WalkerConformance: for each fixture (Phase 1 + deferred
-// Phase 2), --walker=stdlib and --walker=linux produce byte-identical
-// stable-subset JSON.
+// TestE2E_WalkerConformance: for each fixture, every conformance
+// walker (stdlib, linux, +uring when -tags=uring is in play)
+// produces byte-identical stable-subset JSON. Phase 5 M5 widens
+// from the Phase 4 stdlib↔linux pair to N-walker conformance.
 func TestE2E_WalkerConformance(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
@@ -1024,27 +1072,13 @@ func TestE2E_WalkerConformance(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			args := append([]string{"--json"}, operands...)
-			stdoutSL, _, codeSL := runWithWalker(ctx, t, "stdlib", args...)
-			if codeSL != 0 {
-				t.Fatalf("stdlib: exit %d", codeSL)
-			}
-			stdoutLX, _, codeLX := runWithWalker(ctx, t, "linux", args...)
-			if codeLX != 0 {
-				t.Fatalf("linux: exit %d", codeLX)
-			}
-
-			sl := stripVolatileOrFail(t, stdoutSL, "stdlib")
-			lx := stripVolatileOrFail(t, stdoutLX, "linux")
-			if !bytes.Equal(sl, lx) {
-				t.Errorf("walker output divergence for %s\n--- stdlib ---\n%s\n--- linux ---\n%s", f.name, sl, lx)
-			}
+			assertCrossWalkerByteIdentity(ctx, t, f.name, args...)
 		})
 	}
 }
 
 // TestE2E_WalkerConformanceCanonical: SPEC § 11.3's canonical form
-// (--json --bytes --apparent-size --sort=name) — explicit coverage
-// not currently in the 13-combo matrix.
+// (--json --bytes --apparent-size --sort=name) across all walkers.
 func TestE2E_WalkerConformanceCanonical(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
@@ -1059,21 +1093,7 @@ func TestE2E_WalkerConformanceCanonical(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			args := append([]string{"--json", "--bytes", "--apparent-size", "--sort=name"}, operands...)
-
-			stdoutSL, _, codeSL := runWithWalker(ctx, t, "stdlib", args...)
-			if codeSL != 0 {
-				t.Fatalf("stdlib: exit %d", codeSL)
-			}
-			stdoutLX, _, codeLX := runWithWalker(ctx, t, "linux", args...)
-			if codeLX != 0 {
-				t.Fatalf("linux: exit %d", codeLX)
-			}
-
-			sl := stripVolatileOrFail(t, stdoutSL, "stdlib")
-			lx := stripVolatileOrFail(t, stdoutLX, "linux")
-			if !bytes.Equal(sl, lx) {
-				t.Errorf("canonical-form divergence for %s\n--- stdlib ---\n%s\n--- linux ---\n%s", f.name, sl, lx)
-			}
+			assertCrossWalkerByteIdentity(ctx, t, f.name+"/canonical", args...)
 		})
 	}
 }
@@ -1121,21 +1141,7 @@ func TestE2E_WalkerConformanceMatrix(t *testing.T) {
 					defer cancel()
 					args := append([]string{"--json"}, combo...)
 					args = append(args, operands...)
-
-					stdoutSL, _, codeSL := runWithWalker(ctx, t, "stdlib", args...)
-					if codeSL != 0 {
-						t.Fatalf("stdlib: exit %d", codeSL)
-					}
-					stdoutLX, _, codeLX := runWithWalker(ctx, t, "linux", args...)
-					if codeLX != 0 {
-						t.Fatalf("linux: exit %d", codeLX)
-					}
-
-					sl := stripVolatileOrFail(t, stdoutSL, "stdlib")
-					lx := stripVolatileOrFail(t, stdoutLX, "linux")
-					if !bytes.Equal(sl, lx) {
-						t.Errorf("matrix divergence for %s/%s\n--- stdlib ---\n%s\n--- linux ---\n%s", f.name, name, sl, lx)
-					}
+					assertCrossWalkerByteIdentity(ctx, t, f.name+"/"+name, args...)
 				})
 			}
 		})
@@ -1186,29 +1192,17 @@ func TestE2E_WalkerConformanceTraversalFlags(t *testing.T) {
 					defer cancel()
 					args := append([]string{"--json"}, combo.flags...)
 					args = append(args, operands...)
-
-					stdoutSL, _, codeSL := runWithWalker(ctx, t, "stdlib", args...)
-					if codeSL != 0 {
-						t.Fatalf("stdlib: exit %d", codeSL)
-					}
-					stdoutLX, _, codeLX := runWithWalker(ctx, t, "linux", args...)
-					if codeLX != 0 {
-						t.Fatalf("linux: exit %d", codeLX)
-					}
-
-					sl := stripVolatileOrFail(t, stdoutSL, "stdlib")
-					lx := stripVolatileOrFail(t, stdoutLX, "linux")
-					if !bytes.Equal(sl, lx) {
-						t.Errorf("traversal-flag divergence for %s/%s\n--- stdlib ---\n%s\n--- linux ---\n%s", f.name, combo.name, sl, lx)
-					}
+					assertCrossWalkerByteIdentity(ctx, t, f.name+"/"+combo.name, args...)
 				})
 			}
 		})
 	}
 }
 
-// TestE2E_WalkerLinuxBitIdentityRerun: --walker=linux is bit-stable
-// across 10 reruns of a non-trivial flag combo.
+// TestE2E_WalkerLinuxBitIdentityRerun: every conformance walker
+// produces bit-stable output across 10 reruns of a non-trivial flag
+// combo. Phase 5 M5 widens from "--walker=linux" to all walkers in
+// conformanceWalkers().
 func TestE2E_WalkerLinuxBitIdentityRerun(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires linux walker; current GOOS=" + runtime.GOOS)
@@ -1216,25 +1210,70 @@ func TestE2E_WalkerLinuxBitIdentityRerun(t *testing.T) {
 	f := phase1Fixtures()[0] // SmallFlatTree
 	built := f.spec().Build(t)
 	operands := f.operands(built.Root)
-	args := append([]string{"--walker=linux", "--json", "--tree", "--depth=3", "--histo=all", "--bytes"}, operands...)
 
-	var stripped [10][]byte
-	for i := 0; i < 10; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		stdout, _, code := runDudeBinary(ctx, t, args...)
-		cancel()
-		if code != 0 {
-			t.Fatalf("run %d: exit %d", i, code)
-		}
-		stripped[i] = stripVolatileOrFail(t, []byte(stdout), "rerun")
-		time.Sleep(1 * time.Millisecond)
+	for _, w := range conformanceWalkers() {
+		w := w
+		t.Run(w, func(t *testing.T) {
+			args := append([]string{"--walker=" + w, "--json", "--tree", "--depth=3", "--histo=all", "--bytes"}, operands...)
+			var stripped [10][]byte
+			for i := 0; i < 10; i++ {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				stdout, _, code := runDudeBinary(ctx, t, args...)
+				cancel()
+				if code != 0 {
+					t.Fatalf("run %d: exit %d", i, code)
+				}
+				stripped[i] = stripVolatileOrFail(t, []byte(stdout), "rerun")
+				time.Sleep(1 * time.Millisecond)
+			}
+			for i := 1; i < 10; i++ {
+				if !bytes.Equal(stripped[0], stripped[i]) {
+					t.Errorf("--walker=%s run %d differs from run 0\n--- run 0 ---\n%s\n--- run %d ---\n%s",
+						w, i, stripped[0], i, stripped[i])
+					return
+				}
+			}
+		})
 	}
-	for i := 1; i < 10; i++ {
-		if !bytes.Equal(stripped[0], stripped[i]) {
-			t.Errorf("--walker=linux run %d differs from run 0\n--- run 0 ---\n%s\n--- run %d ---\n%s",
-				i, stripped[0], i, stripped[i])
-			return
-		}
+}
+
+// TestE2E_IoUringEquivLinux: when -tags=uring is in play,
+// `dude --io-uring --json` produces byte-identical stable-subset
+// output to `dude --walker=linux --json` (because the uring walker
+// is structurally identical to the linux walker except for the
+// batched-statx path — same DirBatch shape, same dedup, same
+// rendering). PHASE_5.md M5 / DoD: "--io-uring default behavior".
+func TestE2E_IoUringEquivLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires linux walker; current GOOS=" + runtime.GOOS)
+	}
+	if !e2eUringEnabled {
+		t.Skip("uring backend not built into test binary; rebuild with -tags=uring")
+	}
+	f := phase1Fixtures()[0]
+	built := f.spec().Build(t)
+	operands := f.operands(built.Root)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	uringArgs := append([]string{"--io-uring", "--json"}, operands...)
+	linuxArgs := append([]string{"--walker=linux", "--json"}, operands...)
+
+	uringOut, _, uringCode := runDudeBinary(ctx, t, uringArgs...)
+	if uringCode != 0 {
+		t.Fatalf("--io-uring: exit %d", uringCode)
+	}
+	linuxOut, _, linuxCode := runDudeBinary(ctx, t, linuxArgs...)
+	if linuxCode != 0 {
+		t.Fatalf("--walker=linux: exit %d", linuxCode)
+	}
+
+	uringStripped := stripVolatileOrFail(t, []byte(uringOut), "uring")
+	linuxStripped := stripVolatileOrFail(t, []byte(linuxOut), "linux")
+	if !bytes.Equal(uringStripped, linuxStripped) {
+		t.Errorf("--io-uring vs --walker=linux divergence\n--- uring ---\n%s\n--- linux ---\n%s",
+			uringStripped, linuxStripped)
 	}
 }
 
