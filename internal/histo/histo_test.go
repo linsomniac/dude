@@ -2,6 +2,7 @@ package histo
 
 import (
 	"testing"
+	"unicode/utf8"
 )
 
 // TestSizeBucketBoundaries verifies right-exclusive boundary classification.
@@ -86,6 +87,29 @@ func TestExtKey(t *testing.T) {
 		t.Run(tc.in, func(t *testing.T) {
 			if got := extKey(tc.in); got != tc.want {
 				t.Errorf("extKey(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestExtKeyMultibyteSafe verifies rune-safe truncation never produces
+// invalid UTF-8 keys for non-ASCII extensions.
+func TestExtKeyMultibyteSafe(t *testing.T) {
+	cases := []string{
+		"x.ébbbbbbb",    // 8 runes (é + 7 ASCII) → 9 bytes; byte-slice would split é
+		"x.café_long",   // multibyte mid-suffix
+		"x.日本語ABCDEFGH", // mix
+		"x.αβγδεζηθ",    // 8 multibyte runes
+	}
+	for _, in := range cases {
+		in := in
+		t.Run(in, func(t *testing.T) {
+			got := extKey(in)
+			if !utf8.ValidString(got) {
+				t.Errorf("extKey(%q) = %q (invalid UTF-8)", in, got)
+			}
+			if runes := []rune(got); len(runes) > 8 {
+				t.Errorf("extKey(%q) = %q (%d runes, want ≤8)", in, got, len(runes))
 			}
 		})
 	}

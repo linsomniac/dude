@@ -134,10 +134,11 @@ type ExtStat struct {
 // file" bug.
 //
 // AIDEV-NOTE: Extension extraction: lower → strip leading dot → truncate
-// to last 8 ASCII chars. ".tar.gz" → "gz" (filepath.Ext returns ".gz" —
+// to the last 8 RUNES. ".tar.gz" → "gz" (filepath.Ext returns ".gz" —
 // stdlib behavior, multi-segment exts collapse to the final segment).
 // Last-8 is more discriminating than first-8 for synthetic names; the
-// 8-char cap matches SPEC § 6.6's "capped at 8 chars."
+// 8-rune cap matches SPEC § 6.6's "capped at 8 chars" while keeping all
+// histogram keys valid UTF-8 (byte slicing would split multi-byte runes).
 func (e *Ext) AddFile(basename string, bytes int64) {
 	if e == nil {
 		return
@@ -169,9 +170,12 @@ func extKey(basename string) string {
 		return ""
 	}
 	ext = strings.ToLower(ext)
-	// Truncate to last 8 ASCII chars (suffix is more discriminating than prefix).
-	if len(ext) > 8 {
-		ext = ext[len(ext)-8:]
+	// Truncate to last 8 RUNES (suffix is more discriminating than prefix).
+	// Rune-based — byte-slicing here would split multibyte UTF-8 sequences
+	// (e.g. `.ébbbbbbb` is 8 runes but 9 bytes; a byte slice would land
+	// inside the `é` continuation byte and corrupt the histogram key).
+	if r := []rune(ext); len(r) > 8 {
+		ext = string(r[len(r)-8:])
 	}
 	return ext
 }
