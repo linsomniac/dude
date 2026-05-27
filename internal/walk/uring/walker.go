@@ -243,12 +243,24 @@ streamLoop:
 				// no-op here.)
 
 				filled := 0
+				overlong := false
 				_, bc, perr := lxshared.ParseDirents(getdentsBuf[consumed:n], n-consumed, func(d lxshared.Dirent) bool {
 					if walkCtx.Err() != nil {
 						return false
 					}
 					if filled >= iouring.StatxBatchSize {
 						return false // batch full; redeliver on next round
+					}
+					// Reject overlong names rather than silently
+					// truncating. Linux NAME_MAX = 255; a kernel-
+					// emitted dirent that exceeds this is malformed.
+					// We surface this as a parser-class error so
+					// the walker abandons the dir via the same code
+					// path as a zero-d_reclen record (single Other++
+					// via handleReaddirErr's default branch).
+					if len(d.Name) > unix.NAME_MAX {
+						overlong = true
+						return false
 					}
 					// Pin path bytes into our per-batch arena +
 					// null-terminate.
@@ -276,6 +288,10 @@ streamLoop:
 					readErr = perr
 					break streamLoop
 				}
+				if overlong {
+					readErr = fmt.Errorf("malformed dirent: name exceeds NAME_MAX (%d) in %q", unix.NAME_MAX, job.Path)
+					break streamLoop
+				}
 				if filled == 0 {
 					consumed += bc
 					if walkCtx.Err() != nil {
@@ -284,15 +300,32 @@ streamLoop:
 					continue
 				}
 
-				// Blocking submit-and-wait.
+				// Blocking submit-and-wait. Codex M3 finding #1:
+				// io_uring_enter failure leaves the ring in an
+				// unknown state — pending SQEs may still be in
+				// flight against our buffers. Treat as root-fatal
+				// (close+abandon the WalkRoot) rather than reusing
+				// the ring.
 				if err := ring.SubmitStatxBatch(reqBuf[:filled]); err != nil {
-					readErr = err
-					break streamLoop
+					c.SetRootError(fmt.Errorf("io_uring submit (job %q): %w", job.Path, err))
+					return
 				}
 
-				// Reap and classify ALL CQEs in this batch.
+				// Reap and classify ALL CQEs in this batch. Codex M3
+				// finding #2: validate the CQE UserData index AND
+				// require the kernel reported exactly `filled`
+				// completions (we asked for min_complete=filled via
+				// IORING_ENTER_GETEVENTS, so the kernel guarantees
+				// at least filled CQEs are ready before
+				// SubmitStatxBatch returns). A mismatch indicates
+				// ring corruption; treat as root-fatal.
 				stopOnCancel := false
-				ring.ReapCompletions(func(cqe iouring.CQE) bool {
+				var protocolErr error
+				reaped := ring.ReapCompletions(func(cqe iouring.CQE) bool {
+					if cqe.UserData >= uint64(filled) {
+						protocolErr = fmt.Errorf("io_uring CQE UserData=%d out of bounds for batch size %d", cqe.UserData, filled)
+						return false
+					}
 					idx := int(cqe.UserData)
 					sd := dbuf[idx]
 					childPath := filepath.Join(job.Path, sd.Name)
@@ -311,6 +344,14 @@ streamLoop:
 					}
 					return true
 				})
+				if protocolErr != nil {
+					c.SetRootError(protocolErr)
+					return
+				}
+				if reaped != filled {
+					c.SetRootError(fmt.Errorf("io_uring reaped %d CQEs for batch of %d in %q", reaped, filled, job.Path))
+					return
+				}
 				if stopOnCancel {
 					return // cancellation during a 4096-flush sendBatch
 				}

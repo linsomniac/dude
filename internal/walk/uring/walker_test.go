@@ -413,11 +413,86 @@ func TestWalker_Cancellation(t *testing.T) {
 	err := <-walkDone
 	close(sink)
 	<-done
+	// context.Canceled is acceptable; nil is also acceptable (the
+	// walk happened to complete before cancellation propagated).
+	// Any OTHER error is unexpected.
 	if err != nil && !errors.Is(err, context.Canceled) {
-		// context.Canceled is acceptable; nil is also acceptable (the
-		// walk happened to complete before cancellation propagated).
-		_ = err
+		t.Fatalf("WalkRoot: unexpected error %v (want nil or context.Canceled)", err)
 	}
+}
+
+// TestWalker_OverlongNameRejected: a kernel-emitted dirent with
+// Name > NAME_MAX is rejected as malformed instead of silently
+// truncating. Codex M3 finding #3 regression test. Uses the
+// readDirentsFn seam to inject a synthetic dirent with a 300-char
+// name.
+func TestWalker_OverlongNameRejected(t *testing.T) {
+	requireProbeOrSkip(t)
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+
+	// Build a 300-byte name (> NAME_MAX=255).
+	longName := strings.Repeat("a", 300)
+	origRead := readDirentsFn
+	t.Cleanup(func() { readDirentsFn = origRead })
+	calls := atomic.Int64{}
+	readDirentsFn = func(walkCtx context.Context, fd int, buf []byte) (int, error) {
+		n := calls.Add(1)
+		if n > 1 {
+			return 0, io.EOF
+		}
+		// Synthesize a single dirent with a 300-char name. reclen
+		// = prefix(19) + 300 + 1 (null) rounded up to multiple of 8.
+		nameBytes := []byte(longName)
+		raw := lxshared.DirentPrefixSize + len(nameBytes) + 1
+		reclen := (raw + 7) &^ 7
+		writeU64NE(buf[0:8], 1)  // ino
+		writeU64NE(buf[8:16], 0) // off
+		writeU16NE(buf[16:18], uint16(reclen))
+		buf[18] = unix.DT_REG
+		copy(buf[19:], nameBytes)
+		buf[19+len(nameBytes)] = 0
+		return reclen, nil
+	}
+
+	var verboseCalls atomic.Int64
+	w := NewWalker(nullFallback{})
+	w.SetVerboseLogger(func(string, error) { verboseCalls.Add(1) })
+
+	sink := make(chan model.ReducerInput, 16)
+	done := make(chan []model.DirBatch, 1)
+	go func() { done <- drainSink(sink) }()
+	walkErr := w.WalkRoot(context.Background(), model.WalkOptions{Workers: 1}, rootSpecForDir(t, dir), sink)
+	close(sink)
+	<-done
+	// Root readdir error → root-fatal. (The single-record buffer
+	// fires on root, so we get a RootError, not a per-job batch.)
+	if walkErr == nil {
+		t.Fatal("WalkRoot: want non-nil error from overlong-name malformed dirent")
+	}
+	if !strings.Contains(walkErr.Error(), "NAME_MAX") {
+		t.Errorf("err = %v; want NAME_MAX-related wrapped error", walkErr)
+	}
+}
+
+// writeU64NE / writeU16NE: small native-endian writers for the
+// overlong-name test. Lifted from lxshared/dirent_test.go's
+// makeDirent — kept inline here to avoid exporting more from
+// lxshared just for tests.
+func writeU64NE(b []byte, v uint64) {
+	// LittleEndian on amd64/arm64; both are NE on these platforms.
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 24)
+	b[4] = byte(v >> 32)
+	b[5] = byte(v >> 40)
+	b[6] = byte(v >> 48)
+	b[7] = byte(v >> 56)
+}
+func writeU16NE(b []byte, v uint16) {
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
 }
 
 // io.EOF / _ unused-import shields for goimports.
