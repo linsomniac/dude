@@ -118,8 +118,12 @@ func renderDirSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo,
 	}
 	// Per-section bar scaling: largest displayed row in this section.
 	// Computed AFTER sort + top-N truncation so the visible rows determine
-	// the scale (PHASE_3.md § 4.4).
-	sectionMax := sectionMaxBytes(rows)
+	// the scale (PHASE_3.md § 4.4). Only computed when --bars is on; in
+	// the default no-bars path this is a no-op.
+	var sectionMax int64
+	if opts.Bars {
+		sectionMax = sectionMaxBytes(rows)
+	}
 	for _, r := range rows {
 		if err := renderRow(w, r, opts, sectionMax); err != nil {
 			return err
