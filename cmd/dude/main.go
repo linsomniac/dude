@@ -41,6 +41,7 @@ type runOpts struct {
 	oneFS          bool
 	countLinks     bool
 	followSymlinks bool
+	color          string
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -129,6 +130,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVarP(&rootOpts.oneFS, "one-file-system", "x", false, "Skip subdirs on a different filesystem")
 	rootCmd.Flags().BoolVarP(&rootOpts.countLinks, "count-links", "l", false, "Count each hardlink (no dedup)")
 	rootCmd.Flags().BoolVarP(&rootOpts.followSymlinks, "dereference", "L", false, "Follow symlinks (du -L)")
+	rootCmd.Flags().StringVar(&rootOpts.color, "color", "auto", "Color mode: auto|always|never")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -153,6 +155,11 @@ func runDude(args []string, out outputs) error {
 		return &exitCodeError{code: 1, err: err}
 	}
 	excludes, err := stdlib.CompileExclude(rootOpts.exclude)
+	if err != nil {
+		_, _ = fmt.Fprintln(out.stderr, err.Error())
+		return &exitCodeError{code: 1, err: err}
+	}
+	colorMode, err := render.ParseColorMode(rootOpts.color)
 	if err != nil {
 		_, _ = fmt.Fprintln(out.stderr, err.Error())
 		return &exitCodeError{code: 1, err: err}
@@ -269,7 +276,7 @@ func runDude(args []string, out outputs) error {
 	for i, rd := range roots {
 		normalizedOperands[i] = rd.Spec.Path
 	}
-	if renderErr := renderResult(out.stdout, result, normalizedOperands, sortOpts, startedAt); renderErr != nil {
+	if renderErr := renderResult(out.stdout, result, normalizedOperands, sortOpts, colorMode, startedAt); renderErr != nil {
 		// Step 12.3/4: classify write error.
 		if errors.Is(renderErr, syscall.EPIPE) {
 			return nil // exit 0
@@ -289,10 +296,11 @@ func runDude(args []string, out outputs) error {
 
 // renderResult dispatches to JSON or flat based on flags.
 //
-// AIDEV-NOTE: JSON output is unaffected by --si / --bytes / --human —
-// SPEC § 9.4 schema v1 always emits raw int64. The units mode only
-// influences flat rendering (PHASE_2.md § 4.7).
-func renderResult(w io.Writer, result *reduce.Result, operands []string, sortOpts render.SortOpts, startedAt time.Time) error {
+// AIDEV-NOTE: JSON output is unaffected by --si / --bytes / --human /
+// --color — SPEC § 9.4 schema v1 always emits raw int64; machine
+// consumers don't need color. Units mode + color only influence flat
+// rendering (PHASE_2.md § 4.7 / § 4.9).
+func renderResult(w io.Writer, result *reduce.Result, operands []string, sortOpts render.SortOpts, colorMode render.ColorMode, startedAt time.Time) error {
 	if rootOpts.jsonOutput {
 		return render.JSON(w, result, operands, render.JSONOpts{
 			TopN: rootOpts.topN,
@@ -300,9 +308,11 @@ func renderResult(w io.Writer, result *reduce.Result, operands []string, sortOpt
 		}, startedAt)
 	}
 	return render.Flat(w, result, render.FlatOpts{
-		UnitsMode: chooseUnitsMode(rootOpts.bytesMode, rootOpts.si),
-		TopN:      rootOpts.topN,
-		Sort:      sortOpts,
+		UnitsMode:   chooseUnitsMode(rootOpts.bytesMode, rootOpts.si),
+		TopN:        rootOpts.topN,
+		Sort:        sortOpts,
+		Color:       colorMode,
+		StdoutIsTTY: render.StdoutIsTerminal(),
 	}, startedAt)
 }
 

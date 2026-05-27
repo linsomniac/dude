@@ -26,6 +26,10 @@ type FlatOpts struct {
 	TopN int
 	// Sort is the per-section comparator.
 	Sort SortOpts
+	// Color selects SIZE-column ANSI policy (PHASE_2.md § 4.9).
+	// Effective output is gated by StdoutIsTTY under ColorAuto.
+	Color       ColorMode
+	StdoutIsTTY bool
 }
 
 // Flat writes the canonical flat-mode output to w (SPEC § 9.1).
@@ -141,7 +145,11 @@ func renderRow(w io.Writer, r Row, opts FlatOpts) error {
 }
 
 func formatBytes(n int64, opts FlatOpts) string {
-	return units.FormatMode(opts.UnitsMode, n, 0)
+	// Format FIRST (honors --si / --bytes), then optionally wrap with
+	// ANSI. Inverting the order would force IEC and silently regress
+	// --si / --bytes (PHASE_2.md § 4.9 codex M2 finding 5).
+	formatted := units.FormatMode(opts.UnitsMode, n, 0)
+	return colorize(opts.Color.shouldColor(opts.StdoutIsTTY), n, formatted)
 }
 
 func renderFooter(w io.Writer, result *reduce.Result, opts FlatOpts, startedAt time.Time) error {
