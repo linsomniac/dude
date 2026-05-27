@@ -4,6 +4,7 @@
 > **Reference:** [SPEC.md § 13](./SPEC.md) Phase 5 row, plus § 6.3 ("Walker implementations" — `uring (internal/walk/uring, //go:build linux && uring, Phase 5): batched statx via io_uring`), § 5 (the SPEC-declared `--io-uring` boolean flag), § 12 (tracked perf goals: ~5–8× warm cache, ~2–3× cold cache), § 14 (`Optional io_uring | TBD (e.g. github.com/iceber/iouring-go) | 5, build-tagged`), § 13 Phase 5 deliverables (`runtime detection with silent fallback`, `opt-in via --io-uring`).
 > **Definition of Done:** see § 6 below.
 > **Decision gate:** SPEC § 13 Phase 5 closes with "≥ 8× speedup or a documented decision to drop the path." Milestone 6 below is the canonical decision gate — it runs the bench on the SPEC § 12 reference dataset, then either (a) ships the walker behind `--io-uring` as documented, or (b) leaves the `internal/walk/uring` package in-tree but documents in CHANGELOG that we didn't meet the tracked goal and that `--io-uring` is "available but not recommended." Either outcome counts as Phase 5 done; ripping the package out is a follow-up clean-up, not part of Phase 5.
+> **Codex review (initial draft → applied fixes):** the first draft of this document drew six codex findings (4 HIGH, 2 MEDIUM). All addressed in-line in the current revision: (1) HIGH — heap-allocated kernel-shared buffers with stable addresses under non-moving GC; safe without `runtime.Pinner` because `SubmitStatxBatch` is blocking, so the kernel never holds async pointers after the syscall returns (see § 1 "Buffer lifetime and pinning"); (2) HIGH — `Probe()` verifies BOTH `io_uring_setup` AND the `IORING_OP_STATX` opcode by submitting one real statx SQE and inspecting `CQE.Res` (see § 1 "Runtime kernel probe" and § 4.7); (3) HIGH — per-CQE `ValidateStatxMask` check on every successful CQE before classification, mirroring the linux walker's synchronous check (see § 1 "Per-CQE statx mask validation" and § 4.10 pseudocode); (4) HIGH — cancellation is checked BETWEEN batches, not mid-batch, matching Phase 4's "syscall-in-flight cannot be ctx-cancelled" carve-out (see § 1 "Cancellation under uring walker"); (5) MEDIUM — `internal/iouring` defines its own ABI structs (`IoUringParams`, `IoUringSqe`, `IoUringCqe`, `IoSqringOffsets`, `IoCqringOffsets`) and opcode/flag/offset constants because `golang.org/x/sys v0.45.0` exports only the syscall numbers; syscalls invoked via `unix.Syscall6` (see § 1 "internal/iouring package" and § 4.4); (6) MEDIUM — `ParseDirents` redesigned in M1 to return `(records, bytesConsumed, err)` so the uring walker can resume parsing within a single getdents buffer across multiple 256-entry batches; yield-false now returns nil error instead of `io.EOF` (see § 1 "ParseDirents API redesign" and § 4.1, § 4.2, M1 of § 5).
 
 ---
 
@@ -11,19 +12,22 @@
 
 In scope (Phase 5 must ship all of these):
 
-- **`internal/iouring` package** (`//go:build linux && uring`) — a minimal Go wrapper around the Linux `io_uring` syscalls (`io_uring_setup(2)`, `io_uring_enter(2)`) and the SQ/CQ ring `mmap`s. Surfaces three operations: ring lifecycle (`New`, `Close`), submitting a *batch* of `IORING_OP_STATX` requests (`SubmitStatxBatch`), and reaping completions (`ReapCompletions`). The wrapper is intentionally narrow — we do not expose general SQE preparation, fixed files, polling mode, multi-shot ops, or any operation other than `IORING_OP_STATX`. The contract is sufficient for the Phase 5 walker; widening it is out of scope. **No third-party dep**: built directly on `golang.org/x/sys/unix` (already a Phase 4 dependency).
+- **`internal/iouring` package** (`//go:build linux && uring`) — a minimal Go wrapper around the Linux `io_uring` syscalls (`io_uring_setup(2)`, `io_uring_enter(2)`) and the SQ/CQ ring `mmap`s. Surfaces three operations: ring lifecycle (`New`, `Close`), submitting a *batch* of `IORING_OP_STATX` requests (`SubmitStatxBatch`), and reaping completions (`ReapCompletions`). The wrapper is intentionally narrow — we do not expose general SQE preparation, fixed files, polling mode, multi-shot ops, or any operation other than `IORING_OP_STATX`. The contract is sufficient for the Phase 5 walker; widening it is out of scope. **No third-party dep**: built directly on `golang.org/x/sys/unix`'s syscall-number constants (`SYS_IO_URING_SETUP` / `SYS_IO_URING_ENTER`, both present in the Phase 4-pinned `x/sys v0.45.0`). **The package defines its own ABI types and opcode/flag constants** — `x/sys` v0.45.0 does NOT export `IoUringParams`, `IoUringSetup`, `IoUringEnter`, `IORING_*` constants, or the SQE/CQE struct types. We mirror the ABI from `<linux/io_uring.h>` (kernel 5.6 baseline, stable since): `IoUringParams`, `IoUringSqOffsets`, `IoUringCqOffsets`, `IoUringSqe`, `IoUringCqe`, opcode constants (`IORING_OP_STATX`), enter-flag constants (`IORING_ENTER_GETEVENTS`), mmap-offset constants (`IORING_OFF_SQ_RING`, `IORING_OFF_CQ_RING`, `IORING_OFF_SQES`). Syscalls are invoked via `unix.Syscall6(unix.SYS_IO_URING_SETUP, ...)` and `unix.Syscall6(unix.SYS_IO_URING_ENTER, ...)`. The Linux io_uring ABI has been stable since kernel 5.4 (only additive changes), so defining the structs ourselves is no more brittle than depending on a third-party wrapper.
 - **`internal/walk/uring` package** (`//go:build linux && uring`) — a sibling implementation of the `walk.Walker` interface. Same callback contract as `linux.Walker` (`SetPermReporter`, `SetVerboseLogger`, `SetBrokenSymlinkReporter`, `SetCycleReporter`). Same per-job pipeline (SPEC § 6.2 steps 1–6). Same error classification. The **only** functional difference vs the linux walker is *how* the per-entry stats are obtained: instead of one synchronous `unix.Statx` per dirent, we collect all the dirents from one `unix.Getdents` chunk into a small per-worker batch, prepare an SQE per dirent, submit the batch with one `io_uring_enter`, then walk the CQEs and route each entry through the same classification logic the linux walker uses. `getdents` itself stays synchronous (per SPEC § 13 Phase 5: "Batched `statx` submission" — getdents batching is not part of the milestone; see § 7 for why).
-- **`internal/walk/lxshared` package** (`//go:build linux`) — extract the pure-function helpers currently duplicated in `internal/walk/linux` so the uring walker can call them without duplicating a third copy. Scope of extraction: `parseDirents`, the `dirent` struct, `getdentsBufSize`, `direntPrefixSize`, `statxMask`, `requiredStatxFields`, `errStatxIncomplete`, `statAt` (synchronous statx wrapper with EINTR retry — uring walker still needs it for the `-L` target-follow path and for the kernel-doesn't-support-batch-statx fallback), `statInfo`, `statxMode`, the `statxFileInfo` adapter, and the pure helpers `classifyKind`, `buildEntry`, `entryBytes`, `dirBytes`, `isPermDenied`, `isNotFound`, `isCycle`, `emitBrokenSymlinkErr`, `openDirEINTR`. Walker-receiver methods (`handleOpenErr`, `handleReaddirErr`, `classifyMetadataErr`, `pushSubdirs`, `sendBatch`) stay per-walker because they thread per-walker callback fields (`perm`, `verbose`, `brokenSym`, `cycleLog`) and per-walker state — but they can be reduced to thin shims around the shared helpers. The migration is **byte-identical at the binary level** — the linux walker's behavior is unchanged before and after M1; the Phase 4 cross-walker matrix catches any regression.
-- **Batched `IORING_OP_STATX`** — Per-dirent: one SQE with `mask = statxMask` (the same minimal field set Phase 4's linux walker uses; SPEC § 6.3 / PHASE_4.md § 4.4); `flags = AT_STATX_SYNC_AS_STAT | AT_SYMLINK_NOFOLLOW` by default; `dirfd` + `path = d_name` (relative-to-dirfd, same as linux walker's `unix.Statx(dirfd, name, ...)`). Batch size cap is `statxBatchSize = 256` entries (§ 4.4 derives the choice). The walker's per-job loop collects up to `statxBatchSize` dirents from `parseDirents`, prepares them all, submits with `SubmitStatxBatch`, reaps all completions, then classifies. On end-of-directory with a partial batch, the partial batch is submitted as the last batch (no minimum-size threshold).
-- **Per-worker io_uring instance** — Each worker owns one `*iouring.Ring` created on `workerLoop` entry and closed via `defer ring.Close()` on exit. Ring depth is `statxBatchSize` (256). Ring lifecycle spans one `WalkRoot` call. No cross-worker sharing, no `sync.Pool`. The per-worker reusable buffers from Phase 4 (`getdentsBuf`, `statxBuf`) still apply, plus two new per-worker arrays: `statxOut [statxBatchSize]unix.Statx_t` for the kernel to fill, and `pathBufs [statxBatchSize][unix.NAME_MAX + 1]byte` for null-terminated path bytes the kernel reads at execute time. Total per-worker working set: ~130 KiB on top of Phase 4's 64 KiB getdents buffer.
-- **Runtime kernel probe with silent fallback** — At `WalkRoot` start (before any worker is spawned), the walker calls `iouring.Probe()`. If the kernel doesn't support io_uring (`io_uring_setup` returns `ENOSYS`) or it's blocked by seccomp (`io_uring_setup` returns `EPERM`), the walker silently delegates to `linux.Walker` for the remainder of `WalkRoot`. The fallback emits one `verbose` log entry per `WalkRoot` (NOT per worker, NOT per dir) so the operator sees "uring unavailable; falling back to linux walker" exactly once. This matches SPEC § 13 Phase 5's "runtime detection with silent fallback." Build-time absence (`-tags=uring` not set) is a *different* failure mode — see the next bullet.
+- **`internal/walk/lxshared` package** (`//go:build linux`) — extract the pure-function helpers currently duplicated in `internal/walk/linux` so the uring walker can call them without duplicating a third copy. Scope of extraction: `parseDirents` (with API redesign — see next bullet), the `dirent` struct, `getdentsBufSize`, `direntPrefixSize`, `statxMask`, `requiredStatxFields`, `errStatxIncomplete`, **`validateStatxMask`** (extracted from the existing `internal/walk/linux/statx.go`; the uring walker needs to call this on every successful CQE — see § 1's "per-CQE statx mask validation" bullet), `statAt` (synchronous statx wrapper with EINTR retry — uring walker still needs it for the `-L` target-follow path), `statInfo`, `statxMode`, the `statxFileInfo` adapter, and the pure helpers `classifyKind`, `buildEntry`, `entryBytes`, `dirBytes`, `isPermDenied`, `isNotFound`, `isCycle`, `emitBrokenSymlinkErr`, `openDirEINTR`. Walker-receiver methods (`handleOpenErr`, `handleReaddirErr`, `classifyMetadataErr`, `pushSubdirs`, `sendBatch`) stay per-walker because they thread per-walker callback fields (`perm`, `verbose`, `brokenSym`, `cycleLog`) and per-walker state — but they can be reduced to thin shims around the shared helpers. The migration is **byte-identical at the binary level** — the linux walker's behavior is unchanged before and after M1; the Phase 4 cross-walker matrix catches any regression.
+- **`ParseDirents` API redesign for batched consumption** — Phase 4's `parseDirents(buf, n, yield)` returns `(records int, error)`, signals "yield asked to stop" via `io.EOF`, and gives the caller NO way to know how many bytes of `buf` were consumed before the stop. The uring walker needs to stop at a batch boundary (when 256 dirents have been collected), inspect the consumed offset, then resume parsing from there on the next batch iteration. M1 redesigns the signature to: `ParseDirents(buf []byte, n int, yield func(d Dirent) bool) (records int, bytesConsumed int, err error)` — `bytesConsumed` is the offset into `buf` immediately after the last yielded record (or after the last `.`/`..` filter); on yield-false, the parser returns `(records, bytesConsumed, nil)` (NO more `io.EOF` sentinel for caller-requested stop — `io.EOF` was always a misuse of the sentinel since "the caller wanted to stop" is not an end-of-input condition). The linux-walker callsites in M1 update from `_, perr := parseDirents(...)` to `_, _, perr := lxshared.ParseDirents(...)` and drop the `!errors.Is(perr, io.EOF)` clause (perr is now always nil on yield-false). The uring walker captures a closure-local `batchFull bool` flag — set by its yield callback when the per-batch dirent count reaches `statxBatchSize` — and reads it after `ParseDirents` returns to distinguish "batch full, resume next round" from "ctx cancelled, abandon job." New tests in M1 cover: (a) calling `ParseDirents` twice on `buf` → `buf[bytesConsumed:]` to consume one buffer in multiple batches; (b) yield-false with non-zero records returns `bytesConsumed > 0` pointing at the right offset; (c) malformed dirent in the middle of the buffer returns the bytes-up-to-the-malformed-record + the error.
+- **Batched `IORING_OP_STATX`** — Per-dirent: one SQE with `mask = statxMask` (the same minimal field set Phase 4's linux walker uses; SPEC § 6.3 / PHASE_4.md § 4.4); `flags = AT_STATX_SYNC_AS_STAT | AT_SYMLINK_NOFOLLOW` by default; `dirfd` + `path = d_name` (relative-to-dirfd, same as linux walker's `unix.Statx(dirfd, name, ...)`). Batch size cap is `statxBatchSize = 256` entries (§ 4.4 derives the choice). The walker's per-job loop collects up to `statxBatchSize` dirents from `ParseDirents` (M1's redesigned batched API — see § 4.1 and § 4.10), prepares them all, submits with `SubmitStatxBatch`, reaps all completions, then classifies. On end-of-directory with a partial batch, the partial batch is submitted as the last batch (no minimum-size threshold).
+- **Per-CQE statx mask validation** — For every CQE with `Res == 0` (successful statx), the walker MUST verify `out.Mask & lxshared.RequiredStatxFields == lxshared.RequiredStatxFields` before classifying or accumulating. This is the same post-call check the Phase 4 linux walker performs via `lxshared.ValidateStatxMask` (extracted in M1 from `internal/walk/linux/statx.go`'s existing `validateStatxMask` helper). If the kernel cleared bits we depend on (`STATX_TYPE` / `STATX_MODE` / `STATX_INO` / `STATX_SIZE` / `STATX_BLOCKS`) — possible on unusual filesystems — the walker maps this to `lxshared.ErrStatxIncomplete` and routes through `classifyMetadataErr` (default branch → `runningErrs.Other++`), exactly as the linux walker does. **A successful CQE without mask validation is NOT safe to use for accounting**; cross-walker bit-identity depends on this.
+- **Per-worker io_uring instance** — Each worker owns one `*iouring.Ring` created on `workerLoop` entry and closed via `defer ring.Close()` on exit. Ring depth is `statxBatchSize` (256). Ring lifecycle spans one `WalkRoot` call. No cross-worker sharing, no `sync.Pool`. The per-worker reusable buffers from Phase 4 (`getdentsBuf`, `statxBuf`) still apply, plus three new per-worker buffer sets the kernel reads/writes asynchronously: a `statxOut` slice (length `statxBatchSize`, element type `unix.Statx_t`) the kernel fills; a `pathBufs` slice of `[unix.NAME_MAX + 1]byte` path arenas the kernel reads at execute time; and a `reqBuf` slice of SQE-preparation records. Total per-worker working set: ~130 KiB on top of Phase 4's 64 KiB getdents buffer.
+- **Buffer lifetime and pinning** — The kernel reads `pathBufs[i]` and writes `statxOut[i]` at SQE execute time, which is AFTER `io_uring_enter` returns from the userspace side… but Phase 5's `SubmitStatxBatch` is **blocking** (see the cancellation bullet below): it waits for all submitted SQEs to complete before returning, so the "kernel has stale pointers into our memory" window is bounded by the syscall's duration. Two requirements follow: (1) the buffers MUST be heap-allocated, not goroutine-stack-allocated. Goroutine stacks can be relocated during stack growth, which would invalidate the pointers the kernel holds. We force heap allocation by constructing via `make([]T, N)` rather than declaring local-variable arrays — escape analysis already routes addresses-of-make-slice-elements to the heap, but we don't rely on that; the M2 implementation asserts heap residence in a test. (2) The buffers MUST stay reachable for the entire ring lifetime (one `WalkRoot` call); they are held by the `Walker` struct via per-worker fields OR captured in `workerLoop`'s closure scope until the `defer ring.Close()` runs. Because the Go GC is non-moving for heap objects, a reachable heap address is stable — no `runtime.Pinner` needed. If a future Phase 5 patch makes `SubmitStatxBatch` non-blocking (i.e. submit-now, reap-later in separate calls), the buffer lifetime contract has to be revisited and `runtime.Pinner` MUST be introduced to cover the gap where the kernel might still be writing into buffers after the submitting goroutine has moved on. Phase 5 explicitly does NOT go down that path.
+- **Runtime kernel probe with silent fallback** — At `WalkRoot` start (before any worker is spawned), the walker calls `iouring.Probe()`. `Probe()` MUST verify BOTH (a) `io_uring_setup` itself works (the base interface is available — not ENOSYS, not EPERM under seccomp) AND (b) `IORING_OP_STATX` is supported by this kernel (the *opcode* could be missing on a kernel that's older than 5.6 but still supports `io_uring_setup`). The op-availability check submits one real `IORING_OP_STATX` SQE against `AT_FDCWD + "/"` with `mask=0`, reaps the CQE, and inspects `cqe.Res`: success (`Res == 0`) means the opcode works; `-EINVAL` or `-EOPNOTSUPP` means the opcode is unsupported (Probe returns `false`); other `Res < 0` values surface the kernel's error and Probe returns `false` (treat as unavailable rather than partially-available). If the probe fails for any reason, the walker silently delegates to `linux.Walker` for the remainder of `WalkRoot`. The fallback emits one `verbose` log entry per `WalkRoot` (NOT per worker, NOT per dir) so the operator sees "uring unavailable; falling back to linux walker" exactly once. This matches SPEC § 13 Phase 5's "runtime detection with silent fallback." **Crucially, an unsupported-op kernel must NOT be allowed to reach `processJob` and route every CQE-error to per-entry `Other++` counters** — that would silently produce zero-byte accounting under what looks like a successful walk; the probe is the gate that prevents this. Build-time absence (`-tags=uring` not set) is a *different* failure mode — see the next bullet.
 - **Build-tag gating** — `internal/iouring/*.go` and `internal/walk/uring/*.go` are gated `//go:build linux && uring`. Without the `uring` tag, the binary still builds but the uring backend is absent. The CLI registers `--io-uring` and `--walker=uring` regardless of the tag (so `--help` always lists them), but selecting either on a binary built without the tag exits 1 at flag-validation time with `--io-uring is not built into this binary (rebuild with -tags=uring)`. Build-time absence is **explicit**, not silent — silent fallback is reserved for the runtime kernel probe.
 - **`--io-uring` CLI flag** — Boolean, default `false`. Phase 5 adds it. When `--io-uring` is set, the walker dispatch picks `uring` instead of whatever `--walker` resolved to. SPEC § 5 lists `--io-uring` as the Phase 5 flag; Phase 5 honors it as the canonical opt-in. A combination of `--walker=stdlib --io-uring` exits 1 at validation time with `--io-uring requires the linux/uring walker, not --walker=stdlib`. The combination of `--walker=linux --io-uring` is equivalent to `--walker=uring` (the user asked for the linux family with the uring optimization). The combination `--walker=auto --io-uring` resolves to `uring` on linux and exits 1 elsewhere with `--io-uring is only available on linux`.
 - **`--walker=uring` extension** — Phase 4 introduced `--walker=auto|linux|stdlib`. Phase 5 widens this to `--walker=auto|linux|stdlib|uring`. `--walker=uring` is equivalent to `--io-uring`. Resolution: `auto` does NOT pick `uring` by default — the user must opt in explicitly via `--io-uring` or `--walker=uring`. `auto` stays at `linux` on linux (Phase 4 behavior) — uring is too operator-sensitive (CAP_SYS_NICE? seccomp policy? kernel >= 5.6?) to be the default. The `--io-uring` flag and `--walker=uring` are aliases; passing both is allowed (idempotent). `--walker=uring` on non-linux or on a binary built without the tag exits 1 with the same error as `--io-uring`.
 - **`cmd/dude/walker_uring.go` / `walker_uring_disabled.go` pair** — `//go:build linux && uring` and `//go:build !linux || !uring`. Both expose `newUringWalker() walk.Walker` and `uringWalkerAvailable() bool`. On linux-with-tag the constructor returns `uring.NewWalker(linux.NewWalker())` (the uring walker takes the linux walker as its fallback target); on non-linux-or-no-tag it returns `nil` and `uringWalkerAvailable()` returns `false`. The CLI's `resolveWalker` rejects `--io-uring` / `--walker=uring` at flag-validation time on non-uring builds with a typed error. Keeps the `internal/walk/uring` import out of non-uring builds entirely.
 - **Cross-walker conformance** — For every Phase 1+2+3 fixture, `dude --walker=stdlib --json`, `dude --walker=linux --json`, and `dude --walker=uring --json` produce **byte-identical stable-subset JSON** (post-`render.StripVolatile`). Tested across the **full Phase 3 13-combo bit-identity matrix** under each walker independently and pairwise. The number of cross-walker assertions grows from Phase 4's 16 × 13 × 1 = 208 pairs (linux vs stdlib) to 16 × 13 × 3 = 624 pairs (3 walker pairs: linux↔stdlib, linux↔uring, uring↔stdlib). Run under the `uring` build tag on the linux CI runner only; the non-uring CI runner exercises only `stdlib` and `linux` per Phase 4.
 - **Phase 4 traversal-flags matrix extension** — `TestE2E_WalkerConformanceTraversalFlags` (Phase 4 M6) currently runs 9 traversal combos × 16 fixtures × (2 walker pairs) = 144 cross-walker assertions. Phase 5 extends this to 9 × 16 × 3 = 432 assertions (3 walker pairs). The Phase 4 test parametrization already supports adding walkers; the extension is mechanical.
-- **Cancellation under `uring` walker** — SIGINT mid-walk → exit 2 + `(interrupted)` footer + goleak clean. The uring walker MUST use the same `walkCtx`-derive + `select { case sink <- batch: case <-walkCtx.Done(): }` send pattern. Cancellation between batches works via `walkCtx`. **Cancellation mid-batch** (while waiting on `io_uring_enter`) is implemented via a `select` between the batch-wait goroutine and `walkCtx.Done()` — when `walkCtx` is cancelled, the walker abandons the in-flight batch (the kernel still drains it, but the userspace walker stops reading CQEs and proceeds to teardown). This is acceptable because (a) the batch is at most `statxBatchSize = 256` entries and finishes within milliseconds even on slow IO; (b) the in-flight syscalls complete asynchronously; (c) the worker's `defer ring.Close()` unmaps the rings on goroutine exit, releasing kernel resources.
+- **Cancellation under `uring` walker** — SIGINT mid-walk → exit 2 + `(interrupted)` footer + goleak clean. The uring walker MUST use the same `walkCtx`-derive + `select { case sink <- batch: case <-walkCtx.Done(): }` send pattern. **Cancellation is checked BETWEEN batches**, not mid-batch. `SubmitStatxBatch` is a blocking call (submit + wait for all completions in one `io_uring_enter(toSubmit=N, minComplete=N, flags=IORING_ENTER_GETEVENTS)` syscall); the worker does not return from it until every submitted SQE has a matching CQE in the ring. This matches Phase 4's existing carve-out (`SPEC § 7 "a syscall already in the kernel cannot be ctx-cancelled"`): a worker blocked in `io_uring_enter` waits for the batch to drain, then checks `walkCtx.Err()` before submitting the next batch. The batch is bounded at 256 entries and on warm-cache local SSD completes in single-digit milliseconds, so the cancellation latency cost is acceptable. **We do NOT abandon in-flight SQEs** — abandoning would race the kernel's asynchronous writes into our buffers against userspace teardown of the ring (a UAF on the `statxOut` / `pathBufs` memory). The worker's `defer ring.Close()` runs only AFTER the worker's blocking submit-and-wait has returned, when the kernel has no more references to our buffers.
 - **Error path parity** — Every error class (root EACCES, root ENOENT, root other I/O, non-root EACCES open, non-root mid-readdir EACCES, ENOENT race, broken `-L` symlink, `-L` cycle, malformed dirent) produces the same `DirBatch` shape and same error counts under uring as under stdlib and linux. Per-CQE errors (statx returned `-EACCES`, `-ENOENT`, etc., in the CQE's `res` field) are routed through the *same* `classifyMetadataErr` helper the linux walker uses — the CQE adapter is in `internal/walk/uring/walker.go` only.
 - **`-L` / `-x` / `-l` semantics** — Identical to linux walker. `-L` target follow does a *second* statx with `flags = AT_STATX_SYNC_AS_STAT` (no `AT_SYMLINK_NOFOLLOW`); the uring walker performs the follow-call **synchronously** (via `lxshared.statAt`) rather than batching it, because the symlink fraction is typically <5% and a batched follow path would double the SQE preparation surface for marginal benefit. `-x` filters directories whose resolved `dev != rootDev`; `-l` is a reducer concern (walker emits raw entries either way).
 - **Benchmark harness extension** — `bench/walker_bench_test.go` (Phase 4 M5) gains a `BenchmarkWalkerUring` mirroring `BenchmarkWalkerStdlib` / `BenchmarkWalkerLinux`. Recorded numbers go into `bench/BENCHMARKS.md` (created in M6 if it doesn't exist yet — Phase 4 left this as an informal artifact). The bench harness is build-tagged `//go:build linux && benchwalk && uring`; without all three tags, the uring benchmark is absent. CI doesn't run benchmarks.
@@ -129,17 +133,18 @@ This section gives the **intent and contract** for each Phase 5 file change. Ful
 
 ### 4.1 `internal/walk/lxshared/*` (M1 — extracted from `internal/walk/linux/`)
 
-New package. Verbatim moves of the pure-function helpers from `internal/walk/linux/`, with two changes:
+New package. Verbatim moves of the pure-function helpers from `internal/walk/linux/`, with three changes:
 
 1. Package declaration: `package lxshared` (was `package linux`).
 2. Exports: existing in-package-private names are exported:
-   - `parseDirents` → `ParseDirents`
+   - `parseDirents` → `ParseDirents` (**with the API redesign documented in § 1's "ParseDirents API redesign" bullet**: new return signature `(records int, bytesConsumed int, err error)`; no more `io.EOF` sentinel on yield-false).
    - `dirent` (struct) → `Dirent`
    - `getdentsBufSize` → `GetdentsBufSize`
    - `direntPrefixSize` → `DirentPrefixSize`
    - `statxMask` → `StatxMask`
    - `requiredStatxFields` → `RequiredStatxFields`
    - `errStatxIncomplete` → `ErrStatxIncomplete`
+   - **`validateStatxMask`** (currently in `internal/walk/linux/statx.go`) → `ValidateStatxMask`. Signature: `func ValidateStatxMask(sx *unix.Statx_t) error` — returns `ErrStatxIncomplete` if `sx.Mask & RequiredStatxFields != RequiredStatxFields`, nil otherwise. Both walkers call this after every successful statx (linux walker: synchronous statx; uring walker: per successful CQE).
    - `statAt` → `StatAt`
    - `statxFlagsNoFollow`, `statxFlagsFollow` → exported
    - `statInfo` → `StatInfo`
@@ -147,6 +152,7 @@ New package. Verbatim moves of the pure-function helpers from `internal/walk/lin
    - `statxFileInfo` (struct + methods) → `StatxFileInfo`
    - `classifyKind`, `buildEntry`, `entryBytes`, `dirBytes`, `isPermDenied`, `isNotFound`, `isCycle`, `emitBrokenSymlinkErr`, `openDirEINTR`, `readDirents` (the EINTR retry helper) → exported (`ClassifyKind`, `BuildEntry`, etc.)
    - Test seam variables (`readDirentsFn`, `statAtFn`) move to `lxshared` and are exported as `ReadDirentsFn` and `StatAtFn`.
+3. **`ParseDirents` API redesign**: the new signature replaces the old one in both walkers. Linux-walker callsites in `internal/walk/linux/walker.go` change from `_, perr := parseDirents(buf, n, yield)` to `_, _, perr := lxshared.ParseDirents(buf, n, yield)` and drop the `!errors.Is(perr, io.EOF)` guard (perr is now nil on yield-false; the malformed-dirent path triggers exactly when perr != nil, no sentinel comparison needed). Phase 4's `walker_edge_test.go` cancellation-via-seam tests update to no longer expect io.EOF from the parser. NEW tests in `lxshared/dirent_test.go`: (a) `TestParseDirents_BatchedConsumption` — fills a `buf` with 10 records, calls `ParseDirents` with a yield that stops at 4 records, asserts `(records=4, bytesConsumed=offset_after_record_4, err=nil)`; then calls again on `buf[bytesConsumed:n]` and asserts the remaining 6 records yield; (b) `TestParseDirents_YieldFalseHasNoEOF` — asserts `err == nil`, NOT `io.EOF`, when yield stops the parse; (c) `TestParseDirents_MalformedReturnsConsumedOffset` — injects a malformed record at position 5; asserts `bytesConsumed` points at the start of the malformed record (so the caller knows how far it got).
 
 The `//go:build linux` constraint applies to every file (uring is a strict subset).
 
@@ -161,12 +167,12 @@ The moved test files (`*_test.go`) come with their assertions intact; the `_test
 The linux walker thins out:
 
 - `getdents.go` shrinks to just the `readDirentsFn` test-seam binding. The parser, buffer size, and dirent struct move to `lxshared`. The `readDirentsFn` var stays in `linux/` because the linux walker tests inject malformed dirents through it; the var binds to `lxshared.ReadDirents`.
-- `statx.go` shrinks to the `statAtFn` test-seam binding. The statx mask, statx wrapper, file-info adapter, and statxMode helper move to `lxshared`. The `statAtFn` var binds to `lxshared.StatAt`.
-- `walker.go` keeps the Walker struct, `WalkRoot`, `workerLoop`, `processJob`, `processDirent`, `handleOpenErr`, `handleReaddirErr`, `classifyMetadataErr`, `pushSubdirs`, `sendBatch`. The intentional-duplication helpers (`classifyKind`, `buildEntry`, etc.) become `lxshared.ClassifyKind(...)`, `lxshared.BuildEntry(...)`, etc. Walker-receiver methods stay because they thread `w.perm`, `w.verbose`, etc.
+- `statx.go` shrinks to the `statAtFn` test-seam binding. The statx mask, statx wrapper, file-info adapter, statxMode helper, AND `validateStatxMask` all move to `lxshared`. The `statAtFn` var binds to `lxshared.StatAt`.
+- `walker.go` keeps the Walker struct, `WalkRoot`, `workerLoop`, `processJob`, `processDirent`, `handleOpenErr`, `handleReaddirErr`, `classifyMetadataErr`, `pushSubdirs`, `sendBatch`. The intentional-duplication helpers (`classifyKind`, `buildEntry`, etc.) become `lxshared.ClassifyKind(...)`, `lxshared.BuildEntry(...)`, etc. Walker-receiver methods stay because they thread `w.perm`, `w.verbose`, etc. The `ParseDirents` callsite inside `processJob`'s streamLoop updates to the new 3-return signature: `_, _, perr := lxshared.ParseDirents(getdentsBuf, n, func(d lxshared.Dirent) bool { ... })` and the surrounding `errors.Is(perr, io.EOF)` clause is removed (yield-false now returns nil error, not io.EOF). The semantics are preserved: malformed dirent → `perr != nil` → handleReaddirErr default branch; cancellation-via-yield → `perr == nil` AND the walker checks its `cancelled` flag (already captured in the closure).
 
 The `readDirBatchSize = 4096` constant stays in `walker.go` (it's SPEC-mandated and the walker is the one that consumes it).
 
-**Linux-walker tests** (`walker_test.go`, `walker_edge_test.go`) keep their existing assertions but switch to `lxshared.ReadDirentsFn` / `lxshared.StatAtFn` for the seam-swap. The tests are run from the linux walker's perspective; the seams are now in `lxshared`.
+**Linux-walker tests** (`walker_test.go`, `walker_edge_test.go`) keep their existing assertions but switch to `lxshared.ReadDirentsFn` / `lxshared.StatAtFn` for the seam-swap. Any test that asserted `errors.Is(perr, io.EOF)` from the parser is updated (Phase 4's `walker_edge_test.go` malformed-dirent test should still pass because it expects a non-EOF error from a malformed record; cancellation-via-yield tests no longer see io.EOF). The tests are run from the linux walker's perspective; the seams are now in `lxshared`.
 
 ### 4.3 `internal/iouring/doc.go` (M2)
 
@@ -186,14 +192,41 @@ The `readDirBatchSize = 4096` constant stays in `walker.go` (it's SPEC-mandated 
 // IORING_OP_GETDENTS), the right move is a follow-up package design,
 // not piecemeal expansion here.
 //
-// Built on golang.org/x/sys/unix (the IoUringSetup, IoUringEnter
-// constants and syscall wrappers); no third-party dep.
+// Built on golang.org/x/sys/unix's SYS_IO_URING_SETUP /
+// SYS_IO_URING_ENTER syscall-number constants invoked via
+// unix.Syscall6; no third-party dep. The io_uring ABI structs
+// (IoUringParams, IoUringSqe, IoUringCqe, ...) and opcode/flag/offset
+// constants are mirrored from <linux/io_uring.h> in this package
+// because x/sys v0.45.0 does not export them.
 package iouring
 ```
 
 ### 4.4 `internal/iouring/ring.go` (M2)
 
 The Ring is a per-worker io_uring instance. Lifecycle: `New(depth uint32) (*Ring, error)` allocates and mmaps the SQ/CQ rings + SQE array; `Close()` munmaps and closes the fd.
+
+**ABI definitions live in `ring.go` (or a sibling `abi.go`) because `golang.org/x/sys v0.45.0` exports only the syscall numbers** (`SYS_IO_URING_SETUP`, `SYS_IO_URING_ENTER`, `SYS_IO_URING_REGISTER`). The struct types (`io_uring_params`, `io_uring_sqe`, `io_uring_cqe`, `io_sqring_offsets`, `io_cqring_offsets`) and the `IORING_OP_*` / `IORING_ENTER_*` / `IORING_OFF_*` constants are mirrored from `<linux/io_uring.h>` (kernel 5.6 baseline). Struct field layouts MUST match the kernel ABI exactly — `Go struct alignment` and `padding` get this right for the canonical types as long as we use `uint32` / `uint64` / `int32` and explicit padding fields where the C struct has anonymous unions. Layout snippet:
+
+```go
+// IoUringParams mirrors struct io_uring_params from <linux/io_uring.h>.
+// Stable since kernel 5.4 (additive-only thereafter).
+type IoUringParams struct {
+    SqEntries    uint32
+    CqEntries    uint32
+    Flags        uint32
+    SqThreadCPU  uint32
+    SqThreadIdle uint32
+    Features     uint32
+    WqFd         uint32
+    Resv         [3]uint32
+    SqOff        IoSqringOffsets
+    CqOff        IoCqringOffsets
+}
+
+// (Similar mirrored structs: IoSqringOffsets, IoCqringOffsets, IoUringSqe, IoUringCqe.
+//  Constants: IORING_OP_STATX = 21, IORING_ENTER_GETEVENTS = 1 << 0,
+//  IORING_OFF_SQ_RING = 0, IORING_OFF_CQ_RING = 0x8000000, IORING_OFF_SQES = 0x10000000.)
+```
 
 ```go
 //go:build linux && uring
@@ -205,7 +238,7 @@ import (
     "syscall"
     "unsafe"
 
-    "golang.org/x/sys/unix"
+    "golang.org/x/sys/unix"  // for SYS_IO_URING_SETUP, SYS_IO_URING_ENTER, mmap helpers
 )
 
 // statxBatchSize is the maximum number of IORING_OP_STATX SQEs the
@@ -238,7 +271,7 @@ type Ring struct {
     sqRing []byte // mmaped (SQ ring head/tail/array)
     cqRing []byte // mmaped (CQ ring head/tail/CQE array)
     sqes   []byte // mmaped (SQE array, distinct from sqRing because the kernel can pin it separately)
-    params unix.IoUringParams
+    params IoUringParams
     // Cached offsets / masks derived from params (head, tail, mask, array)
     // are computed once in New() and cached on the Ring; see ring.go for the
     // exact field layout.
@@ -257,11 +290,14 @@ func New(depth uint32) (*Ring, error) {
     if depth == 0 || depth&(depth-1) != 0 {
         return nil, fmt.Errorf("io_uring ring depth must be a non-zero power of two, got %d", depth)
     }
-    var params unix.IoUringParams
-    fd, err := unix.IoUringSetup(depth, &params)
-    if err != nil {
-        return nil, fmt.Errorf("io_uring_setup(%d): %w", depth, err)
+    var params IoUringParams
+    // unix.Syscall6 because golang.org/x/sys/unix does NOT export an
+    // IoUringSetup wrapper at v0.45.0 — only the syscall number.
+    r1, _, e1 := unix.Syscall6(unix.SYS_IO_URING_SETUP, uintptr(depth), uintptr(unsafe.Pointer(&params)), 0, 0, 0, 0)
+    if e1 != 0 {
+        return nil, fmt.Errorf("io_uring_setup(%d): %w", depth, syscall.Errno(e1))
     }
+    fd := int(r1)
     // mmap the SQ ring, CQ ring, and SQE array per the io_uring(7) ABI.
     // ... (see implementation; ~50 lines)
 }
@@ -315,13 +351,24 @@ type StatxRequest struct {
 // `len(reqs)` completions. Returns the number of completions waiting
 // to be reaped (typically == len(reqs)).
 //
+// **Blocking semantics:** SubmitStatxBatch does NOT return until all
+// submitted SQEs have completed (or the kernel returns an error from
+// io_uring_enter). The single io_uring_enter syscall passes
+// toSubmit=len(reqs), minComplete=len(reqs), flags=IORING_ENTER_GETEVENTS;
+// the kernel only returns to userspace when at least minComplete CQEs
+// are available. This guarantees the kernel holds no async pointers
+// into our pathBufs / statxOut memory after SubmitStatxBatch returns,
+// which is what makes the buffer lifetime contract (§ 1 "Buffer
+// lifetime and pinning") safe without runtime.Pinner. See also the
+// cancellation contract in § 1 — cancellation is checked BETWEEN
+// batches, not mid-batch, because of this blocking semantics.
+//
 // MUST NOT be called concurrently on the same Ring.
 //
-// AIDEV-NOTE: This combines submit + wait into one io_uring_enter call
-// (toSubmit = len(reqs), minComplete = len(reqs), flag =
-// IORING_ENTER_GETEVENTS). The reduction from "submit + reap with
-// separate syscalls" to "one round-trip" is a meaningful chunk of the
-// uring win — keep the API at this granularity.
+// AIDEV-NOTE: This combines submit + wait into one io_uring_enter call.
+// The reduction from "submit + reap with separate syscalls" to "one
+// round-trip" is a meaningful chunk of the uring win — keep the API
+// at this granularity.
 func (r *Ring) SubmitStatxBatch(reqs []StatxRequest) (int, error) {
     if len(reqs) == 0 {
         return 0, nil
@@ -329,12 +376,27 @@ func (r *Ring) SubmitStatxBatch(reqs []StatxRequest) (int, error) {
     if uint32(len(reqs)) > r.params.SqEntries {
         return 0, fmt.Errorf("statx batch of %d exceeds ring depth %d", len(reqs), r.params.SqEntries)
     }
-    // Per-SQE preparation: see io_uring_prep_statx in liburing for the
-    // exact field layout. The SQE struct is in <linux/io_uring.h>;
-    // we mirror it as an unexported sqe struct keyed off the SQE
-    // array's mmap.
+    // Per-SQE preparation: mirror io_uring_prep_statx from liburing.
+    // The SQE struct is mirrored locally as IoUringSqe (see ring.go's
+    // ABI section); we write directly into the mmapped SQE array
+    // keyed off r.sqes.
     // ... (see implementation; ~80 lines incl. SQ-tail write barrier)
-    return unix.IoUringEnter(r.fd, uint32(len(reqs)), uint32(len(reqs)), unix.IORING_ENTER_GETEVENTS, nil)
+
+    // unix.Syscall6 with IORING_ENTER_GETEVENTS = 1<<0, no sigmask.
+    // golang.org/x/sys/unix v0.45.0 does NOT export IoUringEnter —
+    // we go through the raw syscall.
+    r1, _, e1 := unix.Syscall6(
+        unix.SYS_IO_URING_ENTER,
+        uintptr(r.fd),
+        uintptr(len(reqs)),                       // to_submit
+        uintptr(len(reqs)),                       // min_complete
+        uintptr(IoringEnterGetevents),            // flags
+        0, 0,                                     // sig, sigsz (unused)
+    )
+    if e1 != 0 {
+        return 0, fmt.Errorf("io_uring_enter: %w", syscall.Errno(e1))
+    }
+    return int(r1), nil
 }
 ```
 
@@ -382,14 +444,28 @@ func (r *Ring) ReapCompletions(yield func(CQE) bool) int {
 
 package iouring
 
-// Probe reports whether io_uring is available on the current
-// kernel/process. Cheap (one io_uring_setup with depth=2; immediate
-// close on success). Returns false on ENOSYS (pre-5.1 kernel) or
-// EPERM (seccomp / capability filter); true on success.
+// Probe reports whether io_uring AND the IORING_OP_STATX opcode are
+// available on the current kernel. Cheap (one io_uring_setup with
+// depth=2 + one real statx SQE round-trip; immediate close on
+// completion). Returns false on:
+//   - io_uring unavailable: ENOSYS (pre-5.1 kernel) or EPERM (seccomp / capability filter).
+//   - IORING_OP_STATX unsupported: probe SQE's CQE.Res is -EINVAL or -EOPNOTSUPP.
+//   - Any other unexpected condition (treat as unavailable rather than
+//     partially-available — falling back to the linux walker is safer
+//     than running with a kernel that misbehaves on our hot path).
 //
-// AIDEV-NOTE: Phase 5 walkers call Probe at WalkRoot start. A failed
-// probe triggers silent fallback to linux.Walker (per SPEC § 13 Phase
-// 5 "runtime detection with silent fallback"). One verbose log per
+// AIDEV-NOTE: Verifying the OPCODE (not just the base interface) is
+// load-bearing for correctness. A kernel with io_uring_setup but
+// without IORING_OP_STATX would return -EINVAL on every CQE, which
+// the walker's classifyMetadataErr would route to per-entry Other++
+// counters — silently producing zero-byte accounting under what looks
+// like a successful walk. The opcode-availability probe is the gate
+// that prevents this; see PHASE_5.md § 1's "Runtime kernel probe with
+// silent fallback" bullet for the contract.
+//
+// Phase 5 walkers call Probe at WalkRoot start. A failed probe
+// triggers silent fallback to linux.Walker (per SPEC § 13 Phase 5
+// "runtime detection with silent fallback"). One verbose log per
 // WalkRoot — not per worker — so the operator sees the fallback
 // exactly once.
 func Probe() bool {
@@ -397,8 +473,27 @@ func Probe() bool {
     if err != nil {
         return false
     }
-    _ = r.Close()
-    return true
+    defer r.Close()
+    // Submit one real IORING_OP_STATX against a known path.
+    var out unix.Statx_t
+    rootBytes := [...]byte{'/', 0}
+    req := StatxRequest{
+        Dirfd:    unix.AT_FDCWD,
+        Path:     &rootBytes[0],
+        Flags:    unix.AT_STATX_SYNC_AS_STAT,
+        Mask:     0, // we don't need the data; we need the opcode to be honored
+        Out:      &out,
+        UserData: 0,
+    }
+    if _, err := r.SubmitStatxBatch([]StatxRequest{req}); err != nil {
+        return false
+    }
+    var ok bool
+    r.ReapCompletions(func(cqe CQE) bool {
+        ok = cqe.Res == 0
+        return false // stop after the first CQE
+    })
+    return ok
 }
 ```
 
@@ -408,9 +503,12 @@ Test plan for the iouring primitives. Five tests, all `//go:build linux && uring
 
 1. `TestRingLifecycle` — `New(256)` succeeds, `Close()` clean; goleak-clean on the test.
 2. `TestRingInvalidDepth` — `New(0)`, `New(7)`, `New(3)` all return errors (non-power-of-two / zero).
-3. `TestProbeAvailable` — `Probe()` returns true under normal CI; on pre-5.1 kernels, the test SKIPS via `t.Skip()` if `Probe()` is false (CI runners are well past this).
-4. `TestStatxBatchHappyPath` — Create a tmpdir with 10 files; open dirfd; submit a batch of 10 statx SQEs (one per file); reap completions; assert all 10 have `Res == 0` and `Out` fields are populated.
-5. `TestStatxBatchOnEPERM` — Tries to statx a file inside an unreadable directory; the CQE's `Res` is `-EACCES`. (Skipped under root.)
+3. `TestProbeAvailable` — `Probe()` returns true under normal CI; on pre-5.6 kernels, the test SKIPS via `t.Skip()` if `Probe()` is false (CI runners are well past this).
+4. `TestProbeRejectsIoUringSetupFailure` — inject a `Setup` failure (test seam: `setupFn` package-private var); `Probe()` returns false; no leaked fd / mmap.
+5. `TestProbeRejectsStatxOpUnsupported` — submit/probe path mocked to return `-EINVAL` from the probe SQE's CQE; `Probe()` returns false. Catches a regression of codex finding #2 (kernel with io_uring but without IORING_OP_STATX must NOT pass the probe).
+6. `TestStatxBatchHappyPath` — Create a tmpdir with 10 files; open dirfd; submit a batch of 10 statx SQEs (one per file); reap completions; assert all 10 have `Res == 0` and `Out` fields are populated; assert `SubmitStatxBatch` blocked until all CQEs were ready (no half-completed state visible).
+7. `TestStatxBatchOnEPERM` — Tries to statx a file inside an unreadable directory; the CQE's `Res` is `-EACCES`. (Skipped under root.)
+8. `TestStatxBatchSubmitIsBlocking` — Submit a batch; assert `time.Since(start)` is bounded by the kernel's statx latency, NOT zero (i.e. the call did wait for completions). Belt-and-suspenders for the blocking-submit invariant.
 
 Concurrent-use behavior is NOT tested at the iouring layer — the walker's per-worker Ring ownership is the contract.
 
@@ -559,12 +657,22 @@ func (w *Walker) WalkRoot(ctx context.Context, opts model.WalkOptions, root mode
 // goroutine entry. In addition to Phase 4's getdentsBuf and statxBuf,
 // the uring walker carries:
 //   - ring:     a per-worker iouring.Ring (depth = statxBatchSize)
-//   - pathBufs: [statxBatchSize][NAME_MAX+1]byte for null-terminated
-//               path bytes the kernel reads at execute time
-//   - statxOut: [statxBatchSize]unix.Statx_t for the kernel to fill
-//   - reqBuf:   [statxBatchSize]iouring.StatxRequest, the batch
-//   - dbuf:     [statxBatchSize]lxshared.Dirent, the dirent records
-//               we collected from one parseDirents pass
+//   - pathBufs: per-worker arena of [statxBatchSize][NAME_MAX+1]byte
+//               null-terminated path bytes the kernel reads at execute time
+//   - statxOut: per-worker arena of [statxBatchSize]unix.Statx_t the kernel writes
+//   - reqBuf:   per-worker slice of [statxBatchSize]iouring.StatxRequest, the batch
+//   - dbuf:     per-worker slice of [statxBatchSize]lxshared.Dirent, the dirent records
+//               we collected from one ParseDirents pass
+//
+// All four MUST be heap-allocated (constructed via make([]T, N)),
+// NOT declared as local-variable arrays — see PHASE_5.md § 1 "Buffer
+// lifetime and pinning." Goroutine stacks can be relocated on growth;
+// the kernel asynchronously reads/writes into these buffers during
+// SubmitStatxBatch and a stack relocation mid-syscall would invalidate
+// the pointers. Heap addresses are stable under Go's non-moving GC.
+// We do NOT use runtime.Pinner because SubmitStatxBatch is blocking
+// (returns only after all CQEs are ready), so the kernel has no
+// async pointer-holders after the syscall returns.
 //
 // Total per-worker working set: ~130 KiB on top of Phase 4's 64 KiB
 // getdents buffer. Ring depth (256) matches statxBatchSize.
@@ -586,14 +694,20 @@ func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, c *
     var (
         getdentsBuf [lxshared.GetdentsBufSize]byte
         statxBuf    unix.Statx_t
-        // ... per-batch arrays
     )
+    // Heap-allocated per-worker arenas; kernel reads/writes into these
+    // asynchronously, so they must NOT live on the relocatable stack.
+    pathBufs := make([][unix.NAME_MAX + 1]byte, iouring.StatxBatchSize)
+    statxOut := make([]unix.Statx_t, iouring.StatxBatchSize)
+    reqBuf   := make([]iouring.StatxRequest, iouring.StatxBatchSize)
+    dbuf     := make([]lxshared.Dirent, iouring.StatxBatchSize)
+
     for {
         job, ok := c.Pop()
         if !ok {
             return
         }
-        w.processJob(walkCtx, opts, c, sink, job, rootDev, ring, getdentsBuf[:], &statxBuf /* + batch arrays */)
+        w.processJob(walkCtx, opts, c, sink, job, rootDev, ring, getdentsBuf[:], &statxBuf, pathBufs, statxOut, reqBuf, dbuf)
         c.Done()
     }
 }
@@ -608,41 +722,117 @@ func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, c *
 // 4096-cap flush) runs PER CQE, not in a separate post-statx pass.
 // This preserves the linux walker's per-entry semantics — the only
 // thing that's batched is the kernel-side statx work.
+//
+// AIDEV-NOTE: Cancellation is checked BETWEEN batches (at the top of
+// the outer streamLoop and again after each ReapCompletions returns),
+// NOT mid-batch. SubmitStatxBatch is blocking; abandoning a batch
+// in flight would race the kernel's writes into pathBufs / statxOut
+// against ring teardown. See PHASE_5.md § 1 "Cancellation under uring
+// walker" for the contract.
 func (w *Walker) processJob(/* ... */) {
     /* ... open dirfd ... */
 
+streamLoop:
     for {
-        /* ... getdents into getdentsBuf ... */
-        if n == 0 || EOF { break }
-
-        // Collect up to statxBatchSize dirents from this getdents
-        // chunk. If the chunk had > statxBatchSize entries, we run
-        // multiple batch rounds; if it had fewer, we run one
-        // sub-full batch.
-        batchOffset := 0
-        for batchOffset < n {
-            ndirents, perr := lxshared.ParseDirents(getdentsBuf[batchOffset:n], n-batchOffset, func(d lxshared.Dirent) bool {
-                /* copy d.Name into pathBufs[reqBuf-index] with null terminator;
-                 * fill reqBuf[i] with dirfd + flags + mask + Out=&statxOut[i] + UserData=i;
-                 * dbuf[i] = d (so we can route the CQE back to the dirent);
-                 * stop when reqBuf is full (return false) */
-            })
-            /* if perr, set readErr, break; */
-
-            /* submit & reap */
-            _, serr := ring.SubmitStatxBatch(reqBuf[:filled])
-            if serr != nil { /* set readErr; break */ }
-            ring.ReapCompletions(func(cqe iouring.CQE) bool {
-                if walkCtx.Err() != nil { return false }
-                idx := int(cqe.UserData)
-                if cqe.Res < 0 {
-                    w.classifyMetadataErr(filepath.Join(job.Path, string(dbuf[idx].Name)), unix.Errno(-cqe.Res), &runningErrs)
+        if walkCtx.Err() != nil {
+            return // cancellation between getdents calls
+        }
+        n, gerr := lxshared.ReadDirentsFn(walkCtx, dirfd, getdentsBuf)
+        if n > 0 {
+            // Consume one getdents chunk in successive batches of up
+            // to statxBatchSize dirents. ParseDirents (M1 redesigned
+            // API) returns bytesConsumed so we can resume from the
+            // right offset on the next batch round.
+            consumed := 0
+            for consumed < n {
+                filled := 0
+                batchFull := false
+                _, bc, perr := lxshared.ParseDirents(getdentsBuf[consumed:n], n-consumed, func(d lxshared.Dirent) bool {
+                    if walkCtx.Err() != nil {
+                        return false // caller-side cancellation
+                    }
+                    if filled >= iouring.StatxBatchSize {
+                        batchFull = true
+                        return false // caller-side batch-full
+                    }
+                    // Pin the dirent's name into our per-batch path arena.
+                    nb := copy(pathBufs[filled][:unix.NAME_MAX], d.Name)
+                    pathBufs[filled][nb] = 0 // null terminator
+                    reqBuf[filled] = iouring.StatxRequest{
+                        Dirfd:    int32(dirfd),
+                        Path:     &pathBufs[filled][0],
+                        Flags:    lxshared.StatxFlagsNoFollow,
+                        Mask:     lxshared.StatxMask,
+                        Out:      &statxOut[filled],
+                        UserData: uint64(filled),
+                    }
+                    dbuf[filled] = d
+                    filled++
                     return true
+                })
+                if perr != nil {
+                    // Malformed dirent — surface via handleReaddirErr's
+                    // default branch (Other++) and abandon further
+                    // enumeration of this dir.
+                    readErr = perr
+                    break streamLoop
                 }
-                stop := w.classifyAndAccumulate(walkCtx, opts, sink, job, rootDev, dirfd, &statxOut[idx], dbuf[idx], &working, &pending, &runningErrs)
-                return !stop
-            })
-            batchOffset += /* bytes consumed by parseDirents */
+                if filled == 0 {
+                    // Nothing to submit (only cancellation flagged before any
+                    // dirent was collected, or the chunk was all .,..);
+                    // advance offset and continue.
+                    consumed += bc
+                    if walkCtx.Err() != nil {
+                        return
+                    }
+                    continue
+                }
+                // Submit and wait. Blocking — returns when ALL filled
+                // CQEs are ready.
+                if _, serr := ring.SubmitStatxBatch(reqBuf[:filled]); serr != nil {
+                    readErr = serr
+                    break streamLoop
+                }
+                // Reap all CQEs in this batch in completion order. The
+                // CQE order is NOT submission order; UserData carries
+                // the batch-local index that routes back to dbuf /
+                // statxOut. Cancellation is NOT checked inside the
+                // callback — see processJob's AIDEV-NOTE on
+                // "Cancellation is checked BETWEEN batches."
+                _ = ring.ReapCompletions(func(cqe iouring.CQE) bool {
+                    idx := int(cqe.UserData)
+                    childPath := filepath.Join(job.Path, string(dbuf[idx].Name))
+                    if cqe.Res < 0 {
+                        w.classifyMetadataErr(childPath, syscall.Errno(-cqe.Res), &runningErrs)
+                        return true // keep reaping the rest of the batch
+                    }
+                    // Per-CQE statx mask validation — the kernel may
+                    // succeed (Res == 0) while clearing requested
+                    // mask bits on unusual filesystems. The linux
+                    // walker checks this synchronously via
+                    // validateStatxMask; we do the same per CQE.
+                    if err := lxshared.ValidateStatxMask(&statxOut[idx]); err != nil {
+                        w.classifyMetadataErr(childPath, err, &runningErrs)
+                        return true
+                    }
+                    w.classifyAndAccumulate(walkCtx, opts, sink, job, rootDev, dirfd, &statxOut[idx], dbuf[idx], &working, &pending, &runningErrs)
+                    return true
+                })
+                consumed += bc
+                if walkCtx.Err() != nil {
+                    return // cancellation between batches
+                }
+                // Loop continues if batchFull AND consumed < n;
+                // otherwise the inner for falls through.
+                _ = batchFull // documented; not used directly because consumed < n is the loop condition
+            }
+        }
+        if gerr != nil {
+            if errors.Is(gerr, io.EOF) {
+                break streamLoop
+            }
+            readErr = gerr
+            break streamLoop
         }
     }
 
@@ -673,16 +863,21 @@ func (w *Walker) classifyAndAccumulate(/* ... */) bool {
 
 ### 4.11 `internal/walk/uring/walker_test.go` (M3)
 
-Unit-level + small-tree happy-path tests. Mirror `internal/walk/linux/walker_test.go`'s 8 tests:
+Unit-level + small-tree happy-path tests. Mirror `internal/walk/linux/walker_test.go`'s tests:
 
 1. `TestWalker_SingleFile` — one regular file; one DirBatch; correct sizes.
 2. `TestWalker_NestedDirs` — root with one subdir holding one file; two DirBatches; second has SubdirCount=0.
-3. `TestWalker_FanoutBatching` — root with 1000 files; ensure multiple statx batches per `processJob` invocation, and the final DirBatch has all 1000 entries (batched flush at 4096 if the fanout exceeds).
+3. `TestWalker_FanoutBatching` — root with 1000 files; ensure multiple statx batches per `processJob` invocation (at least `ceil(1000/256) = 4` `SubmitStatxBatch` calls per dir), and the final DirBatch has all 1000 entries (batched flush at 4096 if the fanout exceeds).
 4. `TestWalker_EmptyDir` — emits one DirBatch with Entries=[], SubdirCount=0.
-5. `TestWalker_Cancellation` — SIGINT → ctx done → workers exit clean; goleak-clean.
+5. `TestWalker_Cancellation` — SIGINT → ctx done → workers exit clean; goleak-clean. Asserts the walker cancels BETWEEN batches, not mid-batch (the in-flight batch always completes; the next batch is skipped).
 6. `TestWalker_PermDenied` — chmod-0 dir → PermDenied++ + sentinel callback fires.
 7. `TestWalker_RootEnoent` — root path doesn't exist → c.SetRootError; WalkRoot returns the wrapped error.
-8. `TestWalker_FallbackOnUringProbeFail` — inject a Probe-fail (test seam: package-private `probeFn` variable defaulting to `iouring.Probe`; test swaps with a returns-false stub). Verifies the fallback walker's WalkRoot is called and the verbose logger emits "io_uring unavailable" exactly once.
+8. `TestWalker_FallbackOnUringSetupFail` — inject a Probe-fail at the io_uring_setup layer (test seam: package-private `probeFn` variable defaulting to `iouring.Probe`; test swaps with a returns-false stub). Verifies the fallback walker's WalkRoot is called and the verbose logger emits "io_uring unavailable" exactly once.
+9. `TestWalker_FallbackOnStatxOpUnsupported` — inject a Probe-fail at the IORING_OP_STATX layer (test seam: a `statxOpProbeFn` in `internal/iouring` or, equivalently, a higher-level `probeFn` that simulates -EINVAL on the probe SQE's CQE). Verifies the fallback walker's WalkRoot is called and the verbose logger emits "io_uring unavailable" exactly once. This is the test that catches the codex finding #2 regression: a kernel with io_uring but without IORING_OP_STATX must NOT proceed to per-entry walking.
+10. `TestWalker_PerCqeStatxMaskValidation` — inject a successful CQE whose `statxOut[idx].Mask` clears `STATX_BLOCKS`. The walker MUST route the entry through `classifyMetadataErr` (default branch → `runningErrs.Other++`) and NOT include the entry in the DirBatch. Test seam: a CQE-mutator hook in the `internal/walk/uring/walker.go` (similar shape to Phase 4's `readDirentsFn` / `statAtFn` seams). This is the test that catches codex finding #3 regression.
+11. `TestWalker_PerCqeNegativeRes` — inject a CQE with `Res = -EACCES`. The walker routes through `classifyMetadataErr` → `PermDenied++`. Verifies the per-CQE error taxonomy matches the linux walker's per-statx error taxonomy.
+12. `TestWalker_BufferLifetimeOnHeap` — uses `runtime.SetFinalizer` to detect whether `pathBufs[i]` and `statxOut[i]` are reachable from the heap (NOT stack-allocated). If escape analysis ever changes to put them on the stack, this test catches it. Documented as a "guard test" for the codex finding #1 invariant.
+13. `TestWalker_MalformedDirentMidStream` — inject a malformed dirent record halfway through a getdents buffer that has 300 records (so the batch boundary at 256 is crossed before the malformed record is hit). The walker MUST: complete the first 256-entry batch successfully (all CQEs reaped + classified), then on the second batch hit the malformed record at offset > 256, route through `handleReaddirErr`, abandon further enumeration of this dir, emit one final DirBatch with the in-progress accumulated `working` entries. Verifies the ParseDirents batch-resumption from M1 plus the malformed-dirent path remain compatible.
 
 All `//go:build linux && uring`.
 
@@ -924,10 +1119,11 @@ The decision-gate outcome is determined at M6 by running the bench on the operat
 
 Each milestone is one commit; `make build fmt-check tidy-check vet test race lint` must pass at every milestone boundary. **From M2 onward, all `make` targets are run twice**: with the default tag set, and with `-tags=uring`.
 
-### Milestone 1 — Extract `internal/walk/lxshared`
+### Milestone 1 — Extract `internal/walk/lxshared` + `ParseDirents` API redesign
 
 - Create `internal/walk/lxshared/{doc.go, dirent.go, statx.go, classify.go}` and the matching `*_test.go` files.
-- Move files and apply the export-rename sweep listed in § 4.1.
+- Move files and apply the export-rename sweep listed in § 4.1, INCLUDING the new exports: `ValidateStatxMask` (extracted from `linux/statx.go`'s existing `validateStatxMask` helper).
+- **Redesign `ParseDirents`** per § 1's "ParseDirents API redesign" bullet: new signature `(records, bytesConsumed int, err error)`; yield-false returns `(records, bytesConsumed, nil)` (NO `io.EOF` sentinel). Update `internal/walk/linux/walker.go`'s callsite to the new signature and drop the `!errors.Is(perr, io.EOF)` guard. Add the three new `TestParseDirents_*` tests in `lxshared/dirent_test.go`.
 - Update `internal/walk/linux/{getdents.go, statx.go, walker.go, walker_test.go, walker_edge_test.go}` to import `internal/walk/lxshared` and call its exported symbols.
 - Run the Phase 4 cross-walker matrix (`TestE2E_WalkerConformanceMatrix`) under stdlib + linux: byte-identical to pre-M1 baseline. **Regression gate.**
 - Verify: `make test race`. Smoke: `go test ./internal/walk/lxshared -race`; `go test ./internal/walk/linux -race`; the Phase 4 e2e suite passes; `./dude --walker=linux /tmp` unchanged.
@@ -1003,8 +1199,13 @@ Each item must hold:
 - [ ] **`internal/walk/lxshared` extraction**: the linux walker's behavior is byte-identical before and after M1 (verified by running the Phase 4 cross-walker matrix and diffing against the pre-M1 baseline).
 - [ ] **`internal/iouring` package** exists, build-tagged `//go:build linux && uring`. `go vet -tags=uring ./...` clean on linux.
 - [ ] **`internal/iouring.Ring` lifecycle**: `New(256)` succeeds on a kernel with io_uring; `Close()` releases the kernel rings and the fd (verified by file-descriptor count in a tight loop).
-- [ ] **`internal/iouring.SubmitStatxBatch`** correctly prepares N SQEs, calls `io_uring_enter`, returns N CQEs reapable.
-- [ ] **`internal/iouring.Probe()`** returns `true` on a CI runner; returns `false` under simulated kernel-unavailability (test via a seam: `iouring_setupFn` package-private var).
+- [ ] **`internal/iouring.SubmitStatxBatch`** correctly prepares N SQEs, calls `io_uring_enter` with `toSubmit=N minComplete=N flags=IORING_ENTER_GETEVENTS` (blocking submit-and-wait), and returns only after all N CQEs are reapable. Verified by source review (single syscall, no separate submit/wait path).
+- [ ] **`internal/iouring.Probe()` verifies BOTH `io_uring_setup` AND `IORING_OP_STATX`** — submits one real statx SQE against `AT_FDCWD + "/"` and inspects the CQE's `Res`. Returns `false` on `-EINVAL` / `-EOPNOTSUPP` from the probe SQE, on `io_uring_setup` failure, OR on any other CQE error. Tested via seam: `TestWalker_FallbackOnStatxOpUnsupported` simulates `-EINVAL` from the probe SQE and verifies the walker falls back to the linux walker (NOT proceeds with per-entry error accumulation).
+- [ ] **Per-CQE statx mask validation**: every CQE with `Res == 0` runs through `lxshared.ValidateStatxMask` before classification. A CQE with `Res == 0` AND insufficient `Mask` bits routes through `classifyMetadataErr` (default branch → `Other++`) and is excluded from the DirBatch. Tested by `TestWalker_PerCqeStatxMaskValidation`.
+- [ ] **Heap-allocated kernel-shared buffers**: `pathBufs`, `statxOut`, `reqBuf`, `dbuf` are constructed via `make([]T, statxBatchSize)` in `workerLoop`, NOT declared as local-variable arrays. Reachable from the worker goroutine's local frame for the full ring lifetime. Tested by `TestWalker_BufferLifetimeOnHeap`.
+- [ ] **`internal/walk/lxshared.ParseDirents` redesigned signature**: returns `(records int, bytesConsumed int, err error)`; yield-false returns nil error (no more `io.EOF` sentinel). Tested by `TestParseDirents_BatchedConsumption`, `TestParseDirents_YieldFalseHasNoEOF`, `TestParseDirents_MalformedReturnsConsumedOffset`. The linux walker's `processJob` updates to the new signature; its existing tests still pass.
+- [ ] **`internal/walk/lxshared.ValidateStatxMask` extracted** from `internal/walk/linux/statx.go`; both walkers call it (linux walker on every synchronous statx; uring walker on every successful CQE).
+- [ ] **ABI structs defined in `internal/iouring`**: `IoUringParams`, `IoSqringOffsets`, `IoCqringOffsets`, `IoUringSqe`, `IoUringCqe`, opcode/flag/offset constants. NOT importing `unix.IoUringParams` / `unix.IoUringSetup` / `unix.IoUringEnter` / `unix.IORING_*` (not exported by `x/sys v0.45.0`). Syscalls invoked via `unix.Syscall6(unix.SYS_IO_URING_SETUP, ...)` / `unix.Syscall6(unix.SYS_IO_URING_ENTER, ...)`.
 - [ ] **`internal/walk/uring` package** exists, build-tagged `//go:build linux && uring`. `uring.NewWalker(linux.NewWalker())` returns a `*Walker` that satisfies the `walk.Walker` interface (including the four callback setters).
 - [ ] **Batched `IORING_OP_STATX`**: the uring walker's per-job loop submits one batch of up to 256 SQEs per `parseDirents` chunk; reaps all CQEs before classifying. Verified by source review (per-worker `pathBufs`, `statxOut`, `reqBuf` arrays are allocated once in `workerLoop` and reused).
 - [ ] **Per-worker Ring**: `iouring.Ring` is allocated **once per worker** (in `workerLoop`'s preamble); `defer ring.Close()` on worker exit. No `sync.Pool`, no cross-worker sharing. Verified by source review.
@@ -1017,7 +1218,7 @@ Each item must hold:
 - [ ] **Phase 4 cross-walker matrix still passes** under all three walkers independently (16 × 13 × 10 reruns = 2,080 invocations per walker; 6,240 total).
 - [ ] **Traversal-flags matrix extension**: `TestE2E_WalkerConformanceTraversalFlags` runs all 9 combos × 16 fixtures × 3 walker pairs = 432 cross-walker assertions.
 - [ ] **`--io-uring` default behavior**: on a linux+uring build, `dude --io-uring --json /tmp` and `dude --walker=linux --json /tmp` produce byte-identical stable-subset JSON.
-- [ ] **Cancellation under `uring`**: SIGINT mid-walk → exit 2 + `(interrupted)` footer + `goleak.VerifyNone(t)` clean. Tested via `TestWalker_Cancellation` in `internal/walk/uring/walker_test.go` AND via the end-to-end E2E cancellation test.
+- [ ] **Cancellation under `uring`**: SIGINT mid-walk → exit 2 + `(interrupted)` footer + `goleak.VerifyNone(t)` clean. The walker checks cancellation BETWEEN batches (not mid-batch); a batch in flight always completes. This matches Phase 4's existing carve-out (`SPEC § 7`: "a syscall already in the kernel cannot be ctx-cancelled"). Tested via `TestWalker_Cancellation` in `internal/walk/uring/walker_test.go` AND via the end-to-end E2E cancellation test.
 - [ ] **Error path parity**: every error class (root EACCES, root ENOENT, root other I/O, non-root EACCES open, non-root mid-readdir EACCES, ENOENT race, broken `-L` symlink, `-L` cycle, malformed dirent) produces the same `DirBatch` shape and same error counts under uring as under linux. Tested per error class in `internal/walk/uring/walker_test.go`.
 - [ ] **Per-CQE error routing**: a CQE with `Res < 0` (kernel-side statx failure) is routed through the same `classifyMetadataErr` helper as the linux walker. Tested by mocking a CQE-error response via a test seam.
 - [ ] **`-L` / `-x` / `-l` semantics identical** under all three walkers. Confirmed **explicitly** by `TestE2E_WalkerConformanceTraversalFlags`.
@@ -1058,12 +1259,12 @@ Each item must hold:
 
 Hot paths in Phase 5 that warrant `AIDEV-NOTE:`:
 
-- `internal/walk/lxshared/*.go` — extracted from `internal/walk/linux/` in M1; the linux walker's behavior is byte-identical before and after; cross-walker contract for both linux and uring walkers; pure functions only — walker-receiver methods stay per-walker.
-- `internal/iouring/ring.go` — three-mmap dance (SQ ring, CQ ring, SQE array); kernel-ABI atomics for SQ/CQ head/tail updates; lifecycle is per-worker (one Ring per worker for the worker's lifetime); NOT safe for concurrent use; ring depth = 256 (power-of-two requirement + amortized syscall-cost tradeoff).
-- `internal/iouring/statx.go` — `SubmitStatxBatch` combines submit + wait into one `io_uring_enter` call (the round-trip reduction is the main uring win); path buffers MUST stay alive until `ReapCompletions` has yielded the matching CQE (kernel reads them at execute time, not submit time); per-SQE `UserData` is the batch-local index for caller-side matching.
+- `internal/walk/lxshared/*.go` — extracted from `internal/walk/linux/` in M1; the linux walker's behavior is byte-identical before and after; cross-walker contract for both linux and uring walkers; pure functions only — walker-receiver methods stay per-walker; `ParseDirents` has the M1 batch-resumption API (`bytesConsumed` return, no more `io.EOF` sentinel on yield-false); `ValidateStatxMask` is called by both walkers (linux: synchronous statx; uring: per successful CQE).
+- `internal/iouring/ring.go` — ABI structs (`IoUringParams`, `IoSqringOffsets`, `IoCqringOffsets`, `IoUringSqe`, `IoUringCqe`) mirrored locally because `x/sys v0.45.0` doesn't export them; syscalls via `unix.Syscall6(SYS_IO_URING_SETUP, …)` / `unix.Syscall6(SYS_IO_URING_ENTER, …)`; three-mmap dance (SQ ring, CQ ring, SQE array); kernel-ABI atomics for SQ/CQ head/tail updates; lifecycle is per-worker (one Ring per worker for the worker's lifetime); NOT safe for concurrent use; ring depth = 256 (power-of-two requirement + amortized syscall-cost tradeoff).
+- `internal/iouring/statx.go` — `SubmitStatxBatch` is BLOCKING (combines submit + wait via `IORING_ENTER_GETEVENTS` with `minComplete = len(reqs)`); the kernel holds no async pointer references into our buffers after the syscall returns, which is what makes the per-worker heap buffers (pathBufs / statxOut) safe without `runtime.Pinner`; per-SQE `UserData` is the batch-local index for caller-side matching.
 - `internal/iouring/reap.go` — CQE order is NOT submission order; matching via `UserData`; atomic CQ head/tail walk.
-- `internal/iouring/probe.go` — cheap kernel-availability check; one-shot `New(2)` + immediate `Close()`; called once per `WalkRoot` at start.
-- `internal/walk/uring/walker.go` — control flow is byte-for-byte the same as `linux.Walker`; per-entry classification logic runs PER CQE; -L follow is synchronous (via `lxshared.StatAt`), not batched; cancellation mid-batch is implemented via `walkCtx.Err()` check in the `ReapCompletions` callback; per-worker batch arrays (`pathBufs`, `statxOut`, `reqBuf`, `dbuf`) allocated once in `workerLoop`; Probe-fail at `WalkRoot` start triggers silent fallback to the fallback walker; mid-walk Ring failures (e.g. ENOMEM) are root-fatal (no mid-walk fallback because that would interleave two walkers' batches).
+- `internal/iouring/probe.go` — verifies BOTH `io_uring_setup` AND the `IORING_OP_STATX` opcode (submits one real statx SQE against `AT_FDCWD + "/"` and inspects `CQE.Res`); returns false on any negative `Res`, on setup failure, on EPERM under seccomp, etc.; called once per `WalkRoot` at start; load-bearing for correctness — a kernel with io_uring but without IORING_OP_STATX would silently produce zero-byte accounting if the probe didn't catch it.
+- `internal/walk/uring/walker.go` — control flow is byte-for-byte the same as `linux.Walker`; per-entry classification logic runs PER CQE; `ValidateStatxMask` runs on every successful CQE before classification (else a kernel that clears mask bits would silently undercount); `-L` follow is synchronous (via `lxshared.StatAt`), not batched; **cancellation is checked BETWEEN batches, NOT mid-batch** — `SubmitStatxBatch` is blocking, so abandoning mid-batch would race the kernel's writes into our buffers against ring teardown (UAF); per-worker batch arrays (`pathBufs`, `statxOut`, `reqBuf`, `dbuf`) are heap-allocated via `make()` so they survive goroutine stack growth; Probe-fail at `WalkRoot` start triggers silent fallback to the fallback walker; mid-walk Ring failures (e.g. ENOMEM) are root-fatal (no mid-walk fallback because that would interleave two walkers' batches); ParseDirents M1 API: closure-captured `batchFull bool` flag distinguishes "stop because batch full" from "stop because cancelled."
 - `cmd/dude/walker_uring.go` / `walker_uring_disabled.go` — build-tag wall around `internal/walk/uring` import; `uringWalkerAvailable()` is the runtime guard; the no-tag constructor returns `nil` (callers MUST check first; in practice `resolveWalker` is the user-facing gate).
 - `cmd/dude/main.go` — `resolveWalker(name, ioUring)` handles all `(--walker, --io-uring)` combinations; `auto` does NOT pick uring (must opt in); `--walker=stdlib --io-uring` is rejected at validation.
 
