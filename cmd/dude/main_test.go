@@ -222,6 +222,22 @@ func TestInvalidSortKeyExitsOne(t *testing.T) {
 	}
 }
 
+// TestEmptySortKeyExitsOne: explicit --sort= must error (cobra's default
+// only triggers when the flag is omitted; an empty value is user error
+// per PHASE_2.md § 4.10).
+func TestEmptySortKeyExitsOne(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{"--sort=", dir}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Errorf("exit code = %d; want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "invalid --sort") {
+		t.Errorf("stderr missing 'invalid --sort'; got: %q", stderr.String())
+	}
+}
+
 func TestSIFormatsOutput(t *testing.T) {
 	resetFlags()
 	dir := t.TempDir()
@@ -321,6 +337,52 @@ func TestSortFlagAffectsRowOrder(t *testing.T) {
 // passes them in order they expect; returned -1 means not found.
 func orderOf(s, a, b, c string) (int, int, int) {
 	return strings.Index(s, a), strings.Index(s, b), strings.Index(s, c)
+}
+
+// TestSortCountFlagAffectsRowOrder: --sort=count orders subdirs by their
+// rolled-up Files counts (desc); --reverse flips primary while leaving
+// (path, RootIdx) tiebreaks ascending.
+func TestSortCountFlagAffectsRowOrder(t *testing.T) {
+	dir := t.TempDir()
+	// Three subdirs with discriminating file counts: lots(5), few(1), mid(3).
+	mk := func(sub string, n int) {
+		full := filepath.Join(dir, sub)
+		if err := os.MkdirAll(full, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			path := filepath.Join(full, "f"+string(rune('0'+i)))
+			if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mk("lots", 5)
+	mk("few", 1)
+	mk("mid", 3)
+
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--bytes", "--sort=count", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("--sort=count exit=%d stderr=%s", code, stderr.String())
+	}
+	// Expected order: lots (5), mid (3), few (1).
+	if iL, iM, iF := orderOf(stdout.String(), "/lots", "/mid", "/few"); iL >= iM || iM >= iF {
+		t.Errorf("--sort=count: expected lots < mid < few; got positions L=%d M=%d F=%d\nout:\n%s",
+			iL, iM, iF, stdout.String())
+	}
+
+	// --sort=count --reverse: few, mid, lots.
+	resetFlags()
+	stdout.Reset()
+	stderr.Reset()
+	if code := execute([]string{"--bytes", "--sort=count", "-r", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("--sort=count -r exit=%d stderr=%s", code, stderr.String())
+	}
+	if iL, iM, iF := orderOf(stdout.String(), "/lots", "/mid", "/few"); iF >= iM || iM >= iL {
+		t.Errorf("--sort=count -r: expected few < mid < lots; got positions L=%d M=%d F=%d\nout:\n%s",
+			iL, iM, iF, stdout.String())
+	}
 }
 
 // Compile-time check that the test helpers are unexported but reachable.

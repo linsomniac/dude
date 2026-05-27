@@ -1,6 +1,32 @@
 package units
 
-import "testing"
+import (
+	"math"
+	"strings"
+	"testing"
+)
+
+// TestFormatMinInt64 covers the math.MinInt64 boundary: naive `-n` for
+// int64 overflows back to MinInt64, so absForFormat must promote to
+// uint64 to render the magnitude correctly. Test both IEC and SI.
+func TestFormatMinInt64(t *testing.T) {
+	got := Format(math.MinInt64, 0)
+	// Should NOT contain double-minus (proxy for the overflow bug).
+	if strings.Contains(got, "--") {
+		t.Errorf("Format(MinInt64) = %q; contains '--' (overflow signature)", got)
+	}
+	// Must start with a single minus and be non-empty.
+	if !strings.HasPrefix(got, "-") {
+		t.Errorf("Format(MinInt64) = %q; want leading '-'", got)
+	}
+	got = FormatSI(math.MinInt64, 0)
+	if strings.Contains(got, "--") {
+		t.Errorf("FormatSI(MinInt64) = %q; contains '--' (overflow signature)", got)
+	}
+	if !strings.HasPrefix(got, "-") {
+		t.Errorf("FormatSI(MinInt64) = %q; want leading '-'", got)
+	}
+}
 
 func TestFormatIEC(t *testing.T) {
 	cases := []struct {

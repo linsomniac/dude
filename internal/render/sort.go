@@ -10,9 +10,13 @@ import (
 // ParseSortOpts converts CLI strings (`--sort=...`, `--reverse`) into
 // a SortOpts. Returns an error for unknown keys; callers should print
 // + exit 1 (matches PHASE_2.md § 4.10).
+//
+// AIDEV-NOTE: Cobra's default value supplies "size" when --sort is
+// omitted, so we deliberately do NOT accept "" here — an explicit
+// --sort= (empty value) is a user error, not a request for default.
 func ParseSortOpts(key string, reverse bool) (SortOpts, error) {
 	switch key {
-	case "", "size":
+	case "size":
 		return SortOpts{Key: KeySize, Reverse: reverse}, nil
 	case "name":
 		return SortOpts{Key: KeyName, Reverse: reverse}, nil

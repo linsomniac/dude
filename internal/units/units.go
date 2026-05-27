@@ -6,8 +6,28 @@ package units
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 )
+
+// absForFormat returns (sign, |n|) safely against math.MinInt64.
+//
+// AIDEV-NOTE: -math.MinInt64 overflows int64 (still negative); guard by
+// substituting MaxInt64 + 1 worth of magnitude via uint64. Accounted
+// byte counts are non-negative in practice, but the formatters advertise
+// int64 and we test negatives, so the guard is cheap insurance.
+func absForFormat(n int64) (neg bool, abs uint64) {
+	if n < 0 {
+		neg = true
+		if n == math.MinInt64 {
+			abs = uint64(math.MaxInt64) + 1
+		} else {
+			abs = uint64(-n)
+		}
+		return
+	}
+	return false, uint64(n)
+}
 
 // Format formats n as an IEC-prefixed string with one decimal place (e.g.
 // "12.3 GiB") right-padded to at least width characters. Width ≤ 0 means
@@ -22,20 +42,13 @@ func Format(n int64, width int) string {
 	const unit = 1024
 	suffixes := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
 
-	var (
-		neg = false
-		abs = n
-	)
-	if n < 0 {
-		neg = true
-		abs = -n
-	}
+	neg, abs := absForFormat(n)
 
 	if abs < unit {
-		return pad(formatInt(abs, neg, "B"), width)
+		return pad(formatUint(abs, neg, "B"), width)
 	}
 	// Find the largest suffix whose threshold (unit^i) is ≤ abs.
-	div := int64(unit)
+	div := uint64(unit)
 	exp := 1
 	for n2 := abs / unit; n2 >= unit && exp < len(suffixes)-1; n2 /= unit {
 		div *= unit
@@ -64,19 +77,12 @@ func FormatSI(n int64, width int) string {
 	const unit = 1000
 	suffixes := []string{"B", "kB", "MB", "GB", "TB", "PB", "EB"}
 
-	var (
-		neg = false
-		abs = n
-	)
-	if n < 0 {
-		neg = true
-		abs = -n
-	}
+	neg, abs := absForFormat(n)
 
 	if abs < unit {
-		return pad(formatInt(abs, neg, "B"), width)
+		return pad(formatUint(abs, neg, "B"), width)
 	}
-	div := int64(unit)
+	div := uint64(unit)
 	exp := 1
 	for n2 := abs / unit; n2 >= unit && exp < len(suffixes)-1; n2 /= unit {
 		div *= unit
@@ -123,7 +129,7 @@ func FormatMode(m Mode, n int64, width int) string {
 	}
 }
 
-func formatInt(abs int64, neg bool, suffix string) string {
+func formatUint(abs uint64, neg bool, suffix string) string {
 	if neg {
 		return fmt.Sprintf("-%d %s", abs, suffix)
 	}
