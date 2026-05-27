@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jafo/dude/internal/histo"
 	"github.com/jafo/dude/internal/model"
 	"github.com/jafo/dude/internal/reduce"
 )
@@ -263,6 +264,17 @@ func FuzzJSONRender(f *testing.F) {
 				PermDenied: permErr, OtherErrors: otherErr,
 			},
 			Interrupted: kindBits&0x4 != 0, // hi-bit toggles interrupted
+		}
+		// Toggle histograms via kindBits bit 3: when set, populate a
+		// non-empty *histo.Set so the JSON `histograms` field gets
+		// exercised by the fuzz target. Without this, the M5 JSON
+		// changes wouldn't be in the fuzz coverage (PHASE_3.md § 4.10).
+		if kindBits&0x8 != 0 {
+			hs := &histo.Set{Size: &histo.Size{}, Ext: &histo.Ext{}, Tree: &histo.Tree{}}
+			hs.Size.AddFile(bytesT)
+			hs.Ext.AddFile(operand, bytesT)
+			hs.Tree.AddDir(int(dirs%64), int(files%200))
+			result.Histo = hs
 		}
 		var buf bytes.Buffer
 		err := JSON(&buf, result, []string{operand},

@@ -2,7 +2,112 @@
 
 ## [Unreleased]
 
-### Phase 2 — Ergonomics & du-flag parity (in progress)
+### Phase 3 — Tree view & histograms (in progress)
+
+#### CLI surface
+
+- `--tree`: indented hierarchical output matching SPEC § 9.2. Each operand
+  renders as a sized row; descendants under it use `├── ` / `└── ` branch
+  glyphs with `│   ` / spaces continuation prefix. Non-directory operands
+  render as a single leaf row (mirrors flat-mode special case).
+- `--depth N`: tree depth bound (default 3). `--depth=0` renders only the
+  operand row per operand. Validation: must be ≥ 0 (else exit 1); error if
+  explicitly set without `--tree`. `--tree --shallow` is allowed; each row
+  shows `OwnBytes` (dir self-bytes + directly-owned leaf bytes) — no rollup.
+- `--bars`: 6-glyph Unicode size bars between SIZE and PATH (per-section
+  scaling; operand row in tree mode renders as full bar when non-zero).
+  Bars use `math/bits.Mul64`/`Div64` for overflow safety up to math.MaxInt64.
+  JSON output unchanged.
+- `--histo=size|ext|tree|all`: repeatable. Each enabled accumulator emits a
+  block below the main flat/tree output (size → ext → tree order). Counts
+  formatted with thousands grouping (`1,204,332`) per SPEC § 9.3.
+  - `size`: 9 right-exclusive byte buckets (`<1 KiB`, `1–10 KiB`, …, `≥10 GiB`).
+  - `ext`: lowercased extension, dot-stripped, truncated to **last 8 runes**
+    (rune-safe; ASCII control chars stripped to prevent terminal injection
+    from pathological filenames). Top-20 in text; full list in JSON.
+  - `tree`: depth (clamped to 63) + fanout buckets (`0`, `1-9`, `10-99`,
+    `≥100`; SPEC § 9.3 explicitly defines `≥100` as the "trouble spot" row).
+
+#### Reducer
+
+- New `DirNode.Depth` field, populated at Phase A creation time from
+  `DirBatch.Depth`. Powers `--tree` rendering and the shallow histogram gate.
+- New `ReducerOptions.Histo *histo.Set` + `Result.Histo` (same pointer).
+  Phase B.2 leaf hook gated on `Leaf.Files > 0` (owner under default dedup,
+  every sighting under `-l`); under `--shallow`, gate tightens to
+  `Parent.Depth == 0` (operand-root direct children only). This preserves
+  `Σ size.count == totals.files` across all four (`-l` × `--shallow`)
+  combinations.
+- New `phaseBHistoTree` pass runs BETWEEN `computeAttributedTo` and
+  `dirInodes`/`leafInodes` drop + `pruneLeaves` so dir-owner selection and
+  fanout (`len(Children) + len(Leaves)`) are both correct. Tree histogram is
+  NOT shallow-gated — describes the walked directory shape.
+- Leaf retention extended: `RenderDepth = max(1, opts.depth)` under `--tree`
+  (NOT `+1` — pruneLeaves drops at `depth >= RenderDepth`; leaves at displayed
+  depth N hang off dir-depth N-1, so RenderDepth=N is sufficient).
+
+#### Renderer
+
+- `internal/render/tree.go`: depth-bounded tree renderer. Column order
+  matches SPEC § 9.2: `<prefix>SIZE [BAR] NAME`. Per-node bar scaling;
+  operand row special-cased (full bar when Bytes>0).
+- `internal/render/bars.go`: `Bar(n, scaleMax)` with overflow-safe arithmetic
+  (math/bits.Mul64+Div64); `FullBar`, `LightBar`, `PadBar` helpers.
+- `internal/render/histo.go`: block renderer for size/ext/tree.
+  20-glyph bars on size buckets; top-20 ext truncation (JSON full).
+  Counts use thousands-grouped `formatGrouped` helper.
+- `internal/render/json.go`: top-level `histograms` field added with
+  `omitempty`. Bucket names use ASCII (`"<1 KiB"`, `"100+"`) — the text
+  renderer's en-dash and `≥` glyphs are intentionally divergent for human
+  display vs machine portability. Schema stays at v1.
+
+#### Test fixture / oracle
+
+- `OracleOpts` struct + `Oracle.PredictWithHisto(operands, opts)` parallels
+  the existing `Predict(operands, mode)` signature; `ExpectedScenario.Histo`
+  field added. Backward-compatible: plain `Predict` still returns
+  `Histo == nil`. Independent reimplementation of the reducer's histogram
+  updates — same intentional duplication pattern as Phase 1/2 oracle.
+- Comprehensive round-trip matrix: 4 fixtures × 4 dedup-combos × 4
+  histogram subsets = 64 subtests asserting `Size.Counts/Bytes`,
+  `Ext.Stats[k]`, `Tree.DepthCounts/FanoutBuckets` agree between oracle
+  and reducer.
+
+#### Tests added
+
+- `internal/histo/histo_test.go`: bucket boundaries, ext extraction
+  (including rune-safe last-8 truncation, control-char stripping,
+  multi-byte UTF-8 safety), fanout/depth bucketing, nil-safe Add* /
+  Enabled.
+- `internal/render/bars_test.go`: ratio math, BarWidth invariants,
+  `math.MaxInt64` overflow safety, PadBar padding/truncation.
+- `internal/render/tree_test.go`: header + divider, depth=0 operand-only,
+  branch prefix `<prefix>SIZE NAME` column order, per-node bars, non-dir
+  operand single-row, depth-beyond-tree stability, top-N truncation,
+  `stripElapsed` regex helper.
+- `internal/render/histo_test.go`: `formatGrouped` boundaries,
+  multi-block rendering, nil-safe Histograms, control-char defense-in-depth.
+- `internal/render/json_test.go`: `FuzzJSONRender` extended to populate
+  `*histo.Set` via fuzz bit (covers the new histograms field).
+- `internal/reduce/reducer_test.go`: 6 new tests covering size/ext/tree
+  accumulators, shallow gate, count-links, count-conservation.
+- `internal/testfix/fixture_test.go`: TestPredictWithHistoSize,
+  TestPredictWithHistoCountConservation, TestPredictBackwardCompat, and
+  the 64-subtest TestPredictWithHistoRoundTripMatrix.
+- `cmd/dude/main_test.go`: 12+ new tests for tree column order, tree
+  validation (--depth without --tree, negative depth), tree+shallow
+  smoke, JSON ignores --tree, histogram flag parsing/dispatch/JSON
+  field presence/absence/count-conservation, full-output golden,
+  bars in tree mode, leaf-as-operand single row.
+- `cmd/dude/e2e_test.go`: TestE2E_HistogramOracleRoundTrip subprocess
+  test cross-checking JSON histograms against `PredictWithHisto` across
+  HardlinkAcrossDirs default + -l and OverlappingDirOperands --shallow.
+- Bit-identity matrix extended to 13 orthogonal combos: Phase 1 (4) +
+  Phase 2 (6, with `--sort=name --reverse`) + Phase 3 (`--bars`,
+  `--tree --depth=3`, `--histo=all`). 16 fixtures × 13 combos × 10 reruns
+  = 2,080 invocations.
+
+### Phase 2 — Ergonomics & du-flag parity (released)
 
 #### CLI surface
 
