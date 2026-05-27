@@ -227,6 +227,61 @@ func TestReducerWorkedExample3OverlappingDirOperands(t *testing.T) {
 
 // TestReducerEmptyDirCreatesDirNode: a root that emits exactly one batch
 // (empty dir) gets a DirNode with no leaves and 0 bytes.
+// TestReducerShallowSkipsRollup builds a two-level tree and asserts
+// that under --shallow each Node.Bytes equals its OwnBytes (no
+// rollup), Totals.Bytes = Σ root.OwnBytes, and the renderer-facing
+// Bytes/Files fields are populated branch-free via copyOwnToTotal
+// (PHASE_2.md § 4.4.1).
+func TestReducerShallowSkipsRollup(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		// Root /r — self 4096; direct leaf /r/f1 (50 bytes).
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, DirBytes: 4096, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 1,
+			Entries: []model.Entry{{Name: "f1", Kind: model.KindFile, Dev: 1, Ino: 200, Bytes: 50}}},
+		// Subdir /r/sub — self 4096; one leaf /r/sub/f2 (1000 bytes).
+		model.DirBatch{DirPath: "/r/sub", DirDev: 1, DirIno: 101, DirBytes: 4096, RootIdx: 0, Depth: 1, Continued: false,
+			Entries: []model.Entry{{Name: "f2", Kind: model.KindFile, Dev: 1, Ino: 201, Bytes: 1000}}},
+	}
+
+	// Non-shallow baseline: rolled up bytes should be 4096+50 + 4096+1000 = 9242.
+	resNorm := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	if resNorm.Totals.Bytes != 9242 {
+		t.Errorf("non-shallow Totals.Bytes = %d; want 9242 (rolled up)", resNorm.Totals.Bytes)
+	}
+
+	// Shallow: root.Bytes = OwnBytes (4096 + 50 = 4146).
+	resShallow := feed(t, reduce.ReducerOptions{RenderDepth: 1, Shallow: true}, roots, batches)
+	rootNode := resShallow.Roots[0].Node
+	if rootNode.OwnBytes != 4146 {
+		t.Errorf("shallow root.OwnBytes = %d; want 4146 (self 4096 + leaf 50)", rootNode.OwnBytes)
+	}
+	if rootNode.Bytes != rootNode.OwnBytes {
+		t.Errorf("shallow root.Bytes = %d; want %d (== OwnBytes via copyOwnToTotal)",
+			rootNode.Bytes, rootNode.OwnBytes)
+	}
+	if rootNode.Files != rootNode.OwnFiles {
+		t.Errorf("shallow root.Files = %d; want %d (== OwnFiles via copyOwnToTotal)",
+			rootNode.Files, rootNode.OwnFiles)
+	}
+	if resShallow.Totals.Bytes != 4146 {
+		t.Errorf("shallow Totals.Bytes = %d; want 4146 (Σ root.OwnBytes)", resShallow.Totals.Bytes)
+	}
+	// The /r/sub child node should also have Bytes = OwnBytes (4096 self
+	// + 1000 leaf = 5096), not the rolled-up 5096+anything.
+	if len(rootNode.Children) != 1 {
+		t.Fatalf("shallow children = %d; want 1", len(rootNode.Children))
+	}
+	sub := rootNode.Children[0]
+	if sub.Bytes != sub.OwnBytes {
+		t.Errorf("shallow sub.Bytes = %d; want OwnBytes %d", sub.Bytes, sub.OwnBytes)
+	}
+	if sub.OwnBytes != 5096 {
+		t.Errorf("shallow sub.OwnBytes = %d; want 5096 (4096+1000)", sub.OwnBytes)
+	}
+}
+
 func TestReducerEmptyDirCreatesDirNode(t *testing.T) {
 	roots := []reduce.RootDescriptor{
 		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},

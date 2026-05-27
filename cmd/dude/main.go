@@ -36,6 +36,7 @@ type runOpts struct {
 	verbose      bool
 	sortKey      string
 	reverse      bool
+	shallow      bool
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -119,6 +120,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVar(&rootOpts.verbose, "verbose", false, "Per-entry error logging")
 	rootCmd.Flags().StringVar(&rootOpts.sortKey, "sort", "size", "Sort key: size|name|count")
 	rootCmd.Flags().BoolVarP(&rootOpts.reverse, "reverse", "r", false, "Reverse primary sort order")
+	rootCmd.Flags().BoolVar(&rootOpts.shallow, "shallow", false, "Don't roll up subdirectories")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -184,6 +186,7 @@ func runDude(args []string, out outputs) error {
 		r := reduce.New(reduce.ReducerOptions{
 			ApparentSize: rootOpts.apparentSize,
 			RenderDepth:  1,
+			Shallow:      rootOpts.shallow,
 		})
 		result, reduceErr = r.Run(ctx, sink, roots)
 	}()

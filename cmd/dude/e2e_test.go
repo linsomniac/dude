@@ -309,6 +309,7 @@ func TestE2E_TenXRerunBitIdentity(t *testing.T) {
 		{"--sort=count"},
 		{"--reverse"},
 		{"--sort=name", "--reverse"},
+		{"--shallow"},
 	}
 	for _, f := range phase1Fixtures() {
 		f := f

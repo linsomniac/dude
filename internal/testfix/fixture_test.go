@@ -432,6 +432,44 @@ func TestFifoSpecial(t *testing.T) {
 	})
 }
 
+// TestShallowOracleRoundTrip: runs --shallow oracle prediction against
+// the actual reducer for a 2-level tree. Confirms Mode.Shallow's
+// dirOwnBytes/dirOwnFiles agree with reducer's copyOwnToTotal path.
+func TestShallowOracleRoundTrip(t *testing.T) {
+	spec := testfix.NewOverlappingDirOperands()
+	built := spec.Build(t)
+	for _, base := range []testfix.Mode{testfix.ModeDisk, testfix.ModeApparent} {
+		base := base
+		shallow := base.Shallow()
+		name := "disk-shallow"
+		if base == testfix.ModeApparent {
+			name = "apparent-shallow"
+		}
+		t.Run(name, func(t *testing.T) {
+			pred := built.Oracle.Predict([]string{built.Root}, shallow)
+			result := runDude(t, built.Root, []string{built.Root},
+				model.WalkOptions{Workers: 1, ApparentSize: base == testfix.ModeApparent},
+				reduce.ReducerOptions{RenderDepth: 1, ApparentSize: base == testfix.ModeApparent, Shallow: true})
+			if result.Totals.Bytes != pred.Totals.Bytes {
+				t.Errorf("Totals.Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+			}
+			if result.Totals.Files != pred.Totals.Files {
+				t.Errorf("Totals.Files: actual=%d predicted=%d", result.Totals.Files, pred.Totals.Files)
+			}
+			// Section root: Node.Bytes equals OwnBytes (renderer reads
+			// Bytes; copyOwnToTotal made them equal).
+			if result.Roots[0].Node.Bytes != result.Roots[0].Node.OwnBytes {
+				t.Errorf("shallow: section.Bytes (%d) != OwnBytes (%d)",
+					result.Roots[0].Node.Bytes, result.Roots[0].Node.OwnBytes)
+			}
+			if result.Roots[0].Node.OwnBytes != pred.Sections[0].OwnBytes {
+				t.Errorf("section.OwnBytes: actual=%d predicted=%d",
+					result.Roots[0].Node.OwnBytes, pred.Sections[0].OwnBytes)
+			}
+		})
+	}
+}
+
 // TestFileAsOperand: a file used as a root operand.
 func TestFileAsOperand(t *testing.T) {
 	spec := testfix.NewFileAsOperand()

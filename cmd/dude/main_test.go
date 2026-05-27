@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -382,6 +383,58 @@ func TestSortCountFlagAffectsRowOrder(t *testing.T) {
 	if iL, iM, iF := orderOf(stdout.String(), "/lots", "/mid", "/few"); iF >= iM || iM >= iL {
 		t.Errorf("--sort=count -r: expected few < mid < lots; got positions L=%d M=%d F=%d\nout:\n%s",
 			iL, iM, iF, stdout.String())
+	}
+}
+
+// TestShallowFlagCollapsesTotalToOwnBytes: under --shallow, dude
+// reports only the direct contents of each operand root (no rollup).
+// Build a 2-level tree where rollup would give a different total than
+// shallow, then assert.
+func TestShallowFlagCollapsesTotalToOwnBytes(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "direct"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "deeper"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(args ...string) string {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		if code := execute(args, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+			t.Fatalf("run %v exit=%d stderr=%s", args, code, stderr.String())
+		}
+		return stdout.String()
+	}
+	// Non-shallow: section.bytes includes the deeper file.
+	full := run("--json", "--bytes", "--apparent-size", dir)
+	// Shallow: section.bytes is only the direct file + root self-bytes.
+	shal := run("--json", "--bytes", "--apparent-size", "--shallow", dir)
+
+	// Parse totals.bytes from each.
+	parseTotal := func(s string) int64 {
+		var doc struct {
+			Totals struct {
+				Bytes int64 `json:"bytes"`
+			} `json:"totals"`
+		}
+		if err := json.Unmarshal([]byte(s), &doc); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return doc.Totals.Bytes
+	}
+	fullBytes := parseTotal(full)
+	shalBytes := parseTotal(shal)
+	if shalBytes >= fullBytes {
+		t.Errorf("shallow Totals.Bytes (%d) should be < full (%d)", shalBytes, fullBytes)
+	}
+	// Direct contents in apparent mode: 1 file × 100 bytes + 0 for dirs.
+	if shalBytes != 100 {
+		t.Errorf("shallow Totals.Bytes = %d; want 100 (direct file, apparent mode)", shalBytes)
 	}
 }
 

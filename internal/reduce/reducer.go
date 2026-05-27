@@ -148,11 +148,20 @@ func (r *Reducer) Run(ctx context.Context, sink <-chan model.ReducerInput, roots
 		for _, ri := range r.rootInfo {
 			rollup(ri.Node)
 		}
+	} else {
+		// Shallow path: skip rollup, but copy OwnBytes → Bytes per node so
+		// the flat/JSON renderers stay branch-free (they always read
+		// Node.Bytes / Node.Files). PHASE_2.md § 4.4.1.
+		for _, ri := range r.rootInfo {
+			copyOwnToTotal(ri.Node)
+		}
 	}
 
-	// Aggregate run-wide Bytes / Files from each root's rolled-up totals
-	// (PHASE_1.md § 4.5: Totals.Bytes / Files are the source of truth for
-	// the footer + JSON totals). Errors and Dirs were rolled up in Phase A.
+	// Aggregate run-wide Bytes / Files from each root's contribution.
+	// Non-shallow: ri.Node.Bytes / Files are the rolled-up totals.
+	// Shallow: ri.Node.Bytes / Files were just set to OwnBytes/OwnFiles by
+	// copyOwnToTotal, so the totals are Σ root.OwnBytes / Σ root.OwnFiles
+	// (PHASE_2.md § 4.4.1 — "Totals.Bytes = Σ root.OwnBytes").
 	for _, ri := range r.rootInfo {
 		r.totals.Bytes += ri.Node.Bytes
 		r.totals.Files += ri.Node.Files
@@ -456,6 +465,21 @@ func rollup(n *model.DirNode) {
 	for _, c := range n.Children {
 		n.Bytes += c.Bytes
 		n.Files += c.Files
+	}
+}
+
+// copyOwnToTotal sets Node.Bytes/Files = Node.OwnBytes/OwnFiles for every
+// node in the subtree. Used under --shallow so the flat/JSON renderers
+// can keep reading Node.Bytes/Files unconditionally without branching on
+// the mode (PHASE_2.md § 4.4.1).
+func copyOwnToTotal(n *model.DirNode) {
+	if n == nil {
+		return
+	}
+	n.Bytes = n.OwnBytes
+	n.Files = n.OwnFiles
+	for _, c := range n.Children {
+		copyOwnToTotal(c)
 	}
 }
 

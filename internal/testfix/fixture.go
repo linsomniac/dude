@@ -21,12 +21,31 @@ import (
 )
 
 // Mode picks between disk and apparent accounting modes for predictions.
+//
+// AIDEV-NOTE: Phase 2 introduces additional modifiers (Shallow,
+// Dereference, CountLinks, OneFS, Excludes) per PHASE_2.md § 4.11. Each
+// modifier toggles a specific oracle behavior on top of the base Mode.
+// Today only disk/apparent and Shallow are wired; -L / -l / -x / exclude
+// arrive in their respective milestones.
 type Mode int
 
 const (
 	ModeDisk Mode = iota
 	ModeApparent
+	// Shallow is OR'd into a Mode via the higher bits to request the
+	// oracle's --shallow analogue (skip Phase C). Use Mode.IsShallow /
+	// Mode.Base to introspect.
+	modeShallowBit Mode = 1 << 8
 )
+
+// Shallow returns this mode with the shallow bit set.
+func (m Mode) Shallow() Mode { return m | modeShallowBit }
+
+// IsShallow reports whether the shallow modifier is set.
+func (m Mode) IsShallow() bool { return m&modeShallowBit != 0 }
+
+// Base returns the underlying disk/apparent mode without modifier bits.
+func (m Mode) Base() Mode { return m &^ modeShallowBit }
 
 // Spec is the declarative description of an on-disk fixture.
 type Spec struct {
@@ -517,8 +536,30 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 		sectionStats[i].OwnBytes = bytes // we'll repurpose OwnBytes here as section Bytes — see below
 		_ = ss                           // shadowed
 		sectionStats[i].OwnFiles = files
-		totalBytes += bytes
-		totalFiles += files
+		if mode.IsShallow() {
+			// Shallow totals: Σ root.OwnBytes / OwnFiles (PHASE_2.md
+			// § 4.4.1). For dir operands, that's root self + direct
+			// child leaves owned. For non-dir (leaf) operands, it's the
+			// leaf's bytes if owned.
+			oc := opCtxs[i]
+			var rootBytes, rootFiles int64
+			if oc.Kind == KindDir {
+				rootBytes = dirOwnBytes(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
+				rootFiles = dirOwnFiles(o, oc.Path, i, leafInodeOwners)
+			} else if l, ok := o.leaves[oc.Path]; ok {
+				di := devIno{l.Dev, l.Ino}
+				owner := leafInodeOwners[di]
+				if owner.opIdx == i && owner.path == oc.Path {
+					rootBytes = leafBytesOf(l, mode)
+					rootFiles = 1
+				}
+			}
+			totalBytes += rootBytes
+			totalFiles += rootFiles
+		} else {
+			totalBytes += bytes
+			totalFiles += files
+		}
 
 		// Dir count: dirs in this section's DirsInSection that this
 		// operand owns. But the run-wide dir count counts each walked dir
@@ -543,8 +584,18 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 			sectionFiles    int64
 		)
 		if oc.Kind == KindDir {
-			sectionBytes, sectionFiles = rollupSubtree(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
-			sectionOwnBytes = dirOwnBytes(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
+			if mode.IsShallow() {
+				// Shallow: skip rollup. Section bytes = root's OwnBytes
+				// (self + direct-child leaves under this operand). Files
+				// = leaf-count of direct-child leaves owned by this
+				// operand. Matches PHASE_2.md § 4.4.1.
+				sectionBytes = dirOwnBytes(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
+				sectionOwnBytes = sectionBytes
+				sectionFiles = dirOwnFiles(o, oc.Path, i, leafInodeOwners)
+			} else {
+				sectionBytes, sectionFiles = rollupSubtree(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
+				sectionOwnBytes = dirOwnBytes(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
+			}
 		} else {
 			// Non-dir operand: a single LeafResult. The leaf's Bytes
 			// equals the section's Bytes and OwnBytes; section.Files
@@ -567,8 +618,16 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 		if oc.Kind == KindDir {
 			for dpath := range o.dirs {
 				if filepath.Dir(dpath) == oc.Path && dpath != oc.Path {
-					childBytes, childFiles := rollupSubtree(o, dpath, i, dirInodeOwners, leafInodeOwners, mode)
+					var childBytes, childFiles int64
 					childOwn := dirOwnBytes(o, dpath, i, dirInodeOwners, leafInodeOwners, mode)
+					if mode.IsShallow() {
+						// Shallow: each child dir-row shows only its
+						// OwnBytes / OwnFiles (no rollup).
+						childBytes = childOwn
+						childFiles = dirOwnFiles(o, dpath, i, leafInodeOwners)
+					} else {
+						childBytes, childFiles = rollupSubtree(o, dpath, i, dirInodeOwners, leafInodeOwners, mode)
+					}
 					childDirs = append(childDirs, ExpectedRow{
 						Path: dpath, Kind: KindDir,
 						Bytes: childBytes, Files: childFiles, OwnBytes: childOwn,
@@ -673,6 +732,24 @@ func dirOwnBytes(o *Oracle, path string, opIdx int, dirOwners map[devIno]sightin
 	return bytes
 }
 
+// dirOwnFiles returns the OwnFiles count for one DirNode: the number of
+// direct-child leaves this operand owns. Mirrors reducer's Phase B
+// write to DirNode.OwnFiles. Mode-independent — file count is a pure
+// count, not size-dependent.
+func dirOwnFiles(o *Oracle, path string, opIdx int, leafOwners map[devIno]sighting) int64 {
+	var files int64
+	for lp, l := range o.leaves {
+		if filepath.Dir(lp) != path {
+			continue
+		}
+		ldi := devIno{l.Dev, l.Ino}
+		if owner := leafOwners[ldi]; owner.opIdx == opIdx && owner.path == lp {
+			files++
+		}
+	}
+	return files
+}
+
 // rollupSubtree computes the rolled-up (Bytes, Files) for `path` and all
 // its descendants, attributing only contributions owned by operand `opIdx`.
 func rollupSubtree(o *Oracle, path string, opIdx int, dirOwners map[devIno]sighting, leafOwners map[devIno]sighting, mode Mode) (int64, int64) {
@@ -735,14 +812,14 @@ type sighting struct {
 }
 
 func dirSelfBytesOf(d *dirEntry, mode Mode) int64 {
-	if mode == ModeApparent {
+	if mode.Base() == ModeApparent {
 		return 0
 	}
 	return d.Disk
 }
 
 func leafBytesOf(l *leafEntry, mode Mode) int64 {
-	switch mode {
+	switch mode.Base() {
 	case ModeApparent:
 		switch l.Kind {
 		case KindSpecial:
