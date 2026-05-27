@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -952,5 +953,300 @@ func TestE2E_HistogramOracleRoundTrip(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// PHASE_4.md § 4.9 M5 — cross-walker conformance E2E. All tests
+// linux-only (skip on other GOOS) because they require both walkers
+// to be available in the same binary; the build-tag on
+// internal/walk/linux ensures the linux walker only compiles on
+// linux. The tests run BOTH walkers against the same fixtures and
+// assert stable-subset byte-identity (post-render.StripVolatile).
+
+// runWithWalker is a convenience wrapper that prepends --walker=<w>
+// to args and runs dude in a subprocess.
+func runWithWalker(ctx context.Context, t *testing.T, walker string, args ...string) (stdout, stderr []byte, exit int) {
+	t.Helper()
+	full := append([]string{"--walker=" + walker}, args...)
+	so, se, code := runDudeBinary(ctx, t, full...)
+	return []byte(so), []byte(se), code
+}
+
+func stripVolatileOrFail(t *testing.T, raw []byte, label string) []byte {
+	t.Helper()
+	s, err := render.StripVolatile(raw)
+	if err != nil {
+		t.Fatalf("%s: StripVolatile failed: %v (raw: %q)", label, err, raw)
+	}
+	return s
+}
+
+// TestE2E_WalkerConformance: for each fixture (Phase 1 + deferred
+// Phase 2), --walker=stdlib and --walker=linux produce byte-identical
+// stable-subset JSON.
+func TestE2E_WalkerConformance(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
+	}
+	for _, f := range allFixtures() {
+		f := f
+		t.Run(f.name, func(t *testing.T) {
+			t.Parallel()
+			built := f.spec().Build(t)
+			operands := f.operands(built.Root)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			args := append([]string{"--json"}, operands...)
+			stdoutSL, _, codeSL := runWithWalker(ctx, t, "stdlib", args...)
+			if codeSL != 0 {
+				t.Fatalf("stdlib: exit %d", codeSL)
+			}
+			stdoutLX, _, codeLX := runWithWalker(ctx, t, "linux", args...)
+			if codeLX != 0 {
+				t.Fatalf("linux: exit %d", codeLX)
+			}
+
+			sl := stripVolatileOrFail(t, stdoutSL, "stdlib")
+			lx := stripVolatileOrFail(t, stdoutLX, "linux")
+			if !bytes.Equal(sl, lx) {
+				t.Errorf("walker output divergence for %s\n--- stdlib ---\n%s\n--- linux ---\n%s", f.name, sl, lx)
+			}
+		})
+	}
+}
+
+// TestE2E_WalkerConformanceCanonical: SPEC § 11.3's canonical form
+// (--json --bytes --apparent-size --sort=name) — explicit coverage
+// not currently in the 13-combo matrix.
+func TestE2E_WalkerConformanceCanonical(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
+	}
+	for _, f := range allFixtures() {
+		f := f
+		t.Run(f.name, func(t *testing.T) {
+			t.Parallel()
+			built := f.spec().Build(t)
+			operands := f.operands(built.Root)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			args := append([]string{"--json", "--bytes", "--apparent-size", "--sort=name"}, operands...)
+
+			stdoutSL, _, codeSL := runWithWalker(ctx, t, "stdlib", args...)
+			if codeSL != 0 {
+				t.Fatalf("stdlib: exit %d", codeSL)
+			}
+			stdoutLX, _, codeLX := runWithWalker(ctx, t, "linux", args...)
+			if codeLX != 0 {
+				t.Fatalf("linux: exit %d", codeLX)
+			}
+
+			sl := stripVolatileOrFail(t, stdoutSL, "stdlib")
+			lx := stripVolatileOrFail(t, stdoutLX, "linux")
+			if !bytes.Equal(sl, lx) {
+				t.Errorf("canonical-form divergence for %s\n--- stdlib ---\n%s\n--- linux ---\n%s", f.name, sl, lx)
+			}
+		})
+	}
+}
+
+// TestE2E_WalkerConformanceMatrix: cross-walker byte-identity across
+// the full Phase 3 13-combo matrix. 16 fixtures × 13 combos = 208
+// conformance assertions. Parallel to keep runtime under 60s.
+func TestE2E_WalkerConformanceMatrix(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
+	}
+	combos := [][]string{
+		{},
+		{"--bytes"},
+		{"--apparent-size"},
+		{"--bytes", "--apparent-size"},
+		{"--shallow"},
+		{"--si"},
+		{"--sort=name"},
+		{"--sort=count"},
+		{"--reverse"},
+		{"--sort=name", "--reverse"},
+		{"--bars"},
+		{"--tree", "--depth=3"},
+		{"--histo=all"},
+	}
+	for _, f := range allFixtures() {
+		f := f
+		t.Run(f.name, func(t *testing.T) {
+			t.Parallel()
+			built := f.spec().Build(t)
+			operands := f.operands(built.Root)
+			for _, combo := range combos {
+				combo := combo
+				name := strings.Join(combo, ",")
+				if name == "" {
+					name = "baseline"
+				}
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					args := append([]string{"--json"}, combo...)
+					args = append(args, operands...)
+
+					stdoutSL, _, codeSL := runWithWalker(ctx, t, "stdlib", args...)
+					if codeSL != 0 {
+						t.Fatalf("stdlib: exit %d", codeSL)
+					}
+					stdoutLX, _, codeLX := runWithWalker(ctx, t, "linux", args...)
+					if codeLX != 0 {
+						t.Fatalf("linux: exit %d", codeLX)
+					}
+
+					sl := stripVolatileOrFail(t, stdoutSL, "stdlib")
+					lx := stripVolatileOrFail(t, stdoutLX, "linux")
+					if !bytes.Equal(sl, lx) {
+						t.Errorf("matrix divergence for %s/%s\n--- stdlib ---\n%s\n--- linux ---\n%s", f.name, name, sl, lx)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestE2E_WalkerConformanceTraversalFlags: cross-walker byte-identity
+// for -L / -l / -L+--shallow combos against the Phase 2 fixture suite
+// that exercises each. -x is not covered here (no portable
+// cross-device fixture); the M5 fixup may add a privileged or
+// seam-based check.
+func TestE2E_WalkerConformanceTraversalFlags(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
+	}
+	combos := []struct {
+		name  string
+		flags []string
+	}{
+		{"L", []string{"-L"}},
+		{"l", []string{"-l"}},
+		{"L+shallow", []string{"-L", "--shallow"}},
+		{"l+shallow", []string{"-l", "--shallow"}},
+		{"L+l", []string{"-L", "-l"}},
+	}
+	for _, f := range allFixtures() {
+		f := f
+		t.Run(f.name, func(t *testing.T) {
+			t.Parallel()
+			built := f.spec().Build(t)
+			operands := f.operands(built.Root)
+			for _, combo := range combos {
+				combo := combo
+				t.Run(combo.name, func(t *testing.T) {
+					t.Parallel()
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					args := append([]string{"--json"}, combo.flags...)
+					args = append(args, operands...)
+
+					stdoutSL, _, codeSL := runWithWalker(ctx, t, "stdlib", args...)
+					if codeSL != 0 {
+						t.Fatalf("stdlib: exit %d", codeSL)
+					}
+					stdoutLX, _, codeLX := runWithWalker(ctx, t, "linux", args...)
+					if codeLX != 0 {
+						t.Fatalf("linux: exit %d", codeLX)
+					}
+
+					sl := stripVolatileOrFail(t, stdoutSL, "stdlib")
+					lx := stripVolatileOrFail(t, stdoutLX, "linux")
+					if !bytes.Equal(sl, lx) {
+						t.Errorf("traversal-flag divergence for %s/%s\n--- stdlib ---\n%s\n--- linux ---\n%s", f.name, combo.name, sl, lx)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestE2E_WalkerLinuxBitIdentityRerun: --walker=linux is bit-stable
+// across 10 reruns of a non-trivial flag combo.
+func TestE2E_WalkerLinuxBitIdentityRerun(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires linux walker; current GOOS=" + runtime.GOOS)
+	}
+	f := phase1Fixtures()[0] // SmallFlatTree
+	built := f.spec().Build(t)
+	operands := f.operands(built.Root)
+	args := append([]string{"--walker=linux", "--json", "--tree", "--depth=3", "--histo=all", "--bytes"}, operands...)
+
+	var stripped [10][]byte
+	for i := 0; i < 10; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		stdout, _, code := runDudeBinary(ctx, t, args...)
+		cancel()
+		if code != 0 {
+			t.Fatalf("run %d: exit %d", i, code)
+		}
+		stripped[i] = stripVolatileOrFail(t, []byte(stdout), "rerun")
+		time.Sleep(1 * time.Millisecond)
+	}
+	for i := 1; i < 10; i++ {
+		if !bytes.Equal(stripped[0], stripped[i]) {
+			t.Errorf("--walker=linux run %d differs from run 0\n--- run 0 ---\n%s\n--- run %d ---\n%s",
+				i, stripped[0], i, stripped[i])
+			return
+		}
+	}
+}
+
+// TestE2E_WalkerAutoDefault: dude --json (no explicit --walker) is
+// byte-identical to dude --walker=linux --json on linux and
+// dude --walker=stdlib --json on non-linux.
+func TestE2E_WalkerAutoDefault(t *testing.T) {
+	f := phase1Fixtures()[0] // SmallFlatTree
+	built := f.spec().Build(t)
+	operands := f.operands(built.Root)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	defaultArgs := append([]string{"--json"}, operands...)
+	stdoutDefault, _, codeDefault := runDudeBinary(ctx, t, defaultArgs...)
+	if codeDefault != 0 {
+		t.Fatalf("default: exit %d", codeDefault)
+	}
+
+	want := "stdlib"
+	if runtime.GOOS == "linux" {
+		want = "linux"
+	}
+	explicitArgs := append([]string{"--walker=" + want, "--json"}, operands...)
+	stdoutExplicit, _, codeExplicit := runDudeBinary(ctx, t, explicitArgs...)
+	if codeExplicit != 0 {
+		t.Fatalf("explicit %s: exit %d", want, codeExplicit)
+	}
+
+	defaultStripped := stripVolatileOrFail(t, []byte(stdoutDefault), "default")
+	explicitStripped := stripVolatileOrFail(t, []byte(stdoutExplicit), "explicit")
+	if !bytes.Equal(defaultStripped, explicitStripped) {
+		t.Errorf("auto-default differs from --walker=%s\n--- default ---\n%s\n--- explicit ---\n%s",
+			want, defaultStripped, explicitStripped)
+	}
+}
+
+// TestE2E_WalkerInvalidExits1: --walker=foo exits 1 with the
+// documented error message.
+func TestE2E_WalkerInvalidExits1(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	_, stderr, code := runDudeBinary(ctx, t, "--walker=foo", dir)
+	if code != 1 {
+		t.Errorf("exit = %d; want 1", code)
+	}
+	if !strings.Contains(stderr, `invalid --walker="foo"`) {
+		t.Errorf("stderr missing invalid-walker error; got: %q", stderr)
+	}
+	if !strings.Contains(stderr, "(want: auto|linux|stdlib)") {
+		t.Errorf("stderr missing (want: ...) suffix; got: %q", stderr)
 	}
 }
