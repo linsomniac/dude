@@ -14,7 +14,10 @@ func TestParseColorMode(t *testing.T) {
 		{"auto", ColorAuto, false},
 		{"always", ColorAlways, false},
 		{"never", ColorNever, false},
-		{"", ColorAuto, false}, // empty = auto (cobra default backfills "auto" anyway)
+		// Explicit empty value (--color=) MUST error; cobra default
+		// backfills "auto" when the flag is omitted but a present-
+		// but-empty value is a user error (parallels --sort).
+		{"", 0, true},
 		{"yes", 0, true},
 		{"true", 0, true},
 		{"on", 0, true},

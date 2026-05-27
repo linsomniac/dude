@@ -270,6 +270,65 @@ func TestE2E_DereferenceDuParity(t *testing.T) {
 	}
 }
 
+// TestE2E_ColorMatrix: subprocess-level color checks. The subprocess
+// runner pipes stdout to a buffer (genuinely non-TTY), so --color=auto
+// MUST yield plain output and --color=always MUST yield ANSI even on
+// the FIRST line (the SIZE header). Interaction with --bytes and --si
+// confirms color wraps the units-mode formatted string, not raw IEC.
+func TestE2E_ColorMatrix(t *testing.T) {
+	const ansiOpen = "\x1b[36m"
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	type tc struct {
+		args          []string
+		wantANSI      bool
+		mustContain   string // a payload that must appear (proves --si / --bytes was honored)
+		headerHasANSI bool   // SIZE header line should/shouldn't have ANSI
+	}
+	cases := []tc{
+		{args: []string{"--color=auto", dir}, wantANSI: false, mustContain: "B", headerHasANSI: false},
+		{args: []string{"--color=never", dir}, wantANSI: false, mustContain: "B", headerHasANSI: false},
+		{args: []string{"--color=always", dir}, wantANSI: true, mustContain: "B", headerHasANSI: true},
+		// --color=always --bytes --apparent-size: shows raw 5-byte
+		// payload (apparent-size keeps the byte count from rounding
+		// up to a 4096 block). Proves units-mode preserved through
+		// color.
+		{args: []string{"--color=always", "--bytes", "--apparent-size", dir}, wantANSI: true, mustContain: "5", headerHasANSI: true},
+		// --color=always --si: ANSI present + payload uses SI casing.
+		// 5-byte file is < 1000 so no kB; sanity is "B" suffix (same in
+		// IEC and SI for sub-1k) — payload presence is enough here.
+		{args: []string{"--color=always", "--si", dir}, wantANSI: true, mustContain: "B", headerHasANSI: true},
+	}
+	for _, c := range cases {
+		c := c
+		t.Run(strings.Join(c.args, ","), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			stdout, stderr, code := runDudeBinary(ctx, t, c.args...)
+			if code != 0 {
+				t.Fatalf("exit=%d stderr=%s", code, stderr)
+			}
+			hasANSI := strings.Contains(stdout, ansiOpen)
+			if hasANSI != c.wantANSI {
+				t.Errorf("hasANSI=%v want=%v\nstdout:\n%s", hasANSI, c.wantANSI, stdout)
+			}
+			if !strings.Contains(stdout, c.mustContain) {
+				t.Errorf("missing payload %q (proves units-mode preserved through color)\nstdout:\n%s",
+					c.mustContain, stdout)
+			}
+			// First line check: SIZE header.
+			firstLine := strings.SplitN(stdout, "\n", 2)[0]
+			firstHasANSI := strings.Contains(firstLine, ansiOpen)
+			if firstHasANSI != c.headerHasANSI {
+				t.Errorf("first line ANSI=%v want=%v (PHASE_2.md § 9 head -1 smoke)\nfirst: %q",
+					firstHasANSI, c.headerHasANSI, firstLine)
+			}
+		})
+	}
+}
+
 // TestE2E_CountLinksDuParity: `dude -l --json --bytes <ops>` summed
 // over per-operand totals must equal `du -l -B1 -s <ops>` summed.
 // `du -l` disables cross-operand dedup (each operand reports its full

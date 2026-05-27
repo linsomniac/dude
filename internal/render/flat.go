@@ -49,7 +49,16 @@ type FlatOpts struct {
 // startedAt is captured by the CLI just before the first walk so the
 // reducer can stay timing-agnostic (PHASE_1.md § 4.8).
 func Flat(w io.Writer, result *reduce.Result, opts FlatOpts, startedAt time.Time) error {
-	if _, err := fmt.Fprintln(w, "SIZE  PATH"); err != nil {
+	// Color the SIZE header when color is enabled so a `--color=always
+	// | head -1` smoke shows ANSI on the very first line (PHASE_2.md
+	// § 9 verification snippet). Uses the same cyan-when-active style
+	// as the per-row SIZE column. Passes n=1 to colorize so the
+	// nonzero-only gate admits the header.
+	header := "SIZE  PATH"
+	if opts.Color.shouldColor(opts.StdoutIsTTY) {
+		header = colorize(true, 1, "SIZE") + "  PATH"
+	}
+	if _, err := fmt.Fprintln(w, header); err != nil {
 		return err
 	}
 	multi := len(result.Roots) > 1

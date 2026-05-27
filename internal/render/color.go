@@ -26,9 +26,14 @@ const (
 
 // ParseColorMode parses the `--color=...` value. Returns an error for
 // anything not in {auto,always,never}; callers should print + exit 1.
+//
+// AIDEV-NOTE: cobra's default value supplies "auto" when the flag is
+// omitted; we deliberately do NOT accept "" here — an explicit
+// --color= (empty value) is a user error, not a request for default
+// (parallels --sort's behavior; PHASE_2.md § 4.9 / codex M2 finding).
 func ParseColorMode(s string) (ColorMode, error) {
 	switch s {
-	case "", "auto":
+	case "auto":
 		return ColorAuto, nil
 	case "always":
 		return ColorAlways, nil
