@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -348,8 +349,9 @@ func TestTreeFlagRenders(t *testing.T) {
 		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
 	}
 	out := stdout.String()
-	if !strings.Contains(out, "└── f.txt") && !strings.Contains(out, "├── f.txt") {
-		t.Errorf("--tree output missing branch glyph for f.txt; got:\n%s", out)
+	// SPEC § 9.2 column order: <prefix>SIZE  NAME.
+	if !strings.Contains(out, "── 5 B  f.txt") {
+		t.Errorf("--tree output missing '── 5 B  f.txt' (prefix-first); got:\n%s", out)
 	}
 }
 
@@ -426,6 +428,54 @@ func TestTreeShallowSmoke(t *testing.T) {
 	if !strings.Contains(out, dir) {
 		t.Errorf("operand row missing; got:\n%s", out)
 	}
+}
+
+// TestTreeFullOutputGolden: build a known fixture, run --tree, and
+// compare the full output (after stripElapsed) against a deterministic
+// expected string. This is the subprocess-level golden test required by
+// PHASE_3.md M3 — it locks in column order (prefix-first), branch glyphs,
+// continuation prefixes, and operand-row formatting.
+func TestTreeFullOutputGolden(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	// Build:
+	//   dir/
+	//   ├── a/
+	//   │   └── leaf  (5 bytes)
+	//   └── top.txt   (3 bytes)
+	if err := os.MkdirAll(filepath.Join(dir, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a", "leaf"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "top.txt"), []byte("abc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--tree", "--depth=3", "--apparent-size", "--sort=name", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	// Strip elapsed-time token (·  N.NNs) for comparison.
+	got := stripElapsed(stdout.String())
+
+	want := "SIZE  PATH\n" +
+		"8 B  " + dir + "\n" +
+		"├── 5 B  a\n" +
+		"│   └── 5 B  leaf\n" +
+		"└── 3 B  top.txt\n" +
+		strings.Repeat("─", 60) + "\n" +
+		"8 B total · 2 files · 2 dirs\n"
+	if got != want {
+		t.Errorf("tree output mismatch.\nGot:\n%s\nWant:\n%s", got, want)
+	}
+}
+
+// stripElapsed is local to main_test (avoids the internal/render
+// version's package visibility).
+func stripElapsed(s string) string {
+	re := regexp.MustCompile(` · \d+\.\d+s`)
+	return re.ReplaceAllString(s, "")
 }
 
 // TestTreeDoesNotAffectJSON: --tree is silently ignored in JSON mode.

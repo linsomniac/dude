@@ -181,6 +181,13 @@ func renderTreeChildren(w io.Writer, node *model.DirNode, prefix string, level i
 	return nil
 }
 
+// renderTreeRow emits one descendant row. SPEC § 9.2 column order:
+//
+//	<prefix>SIZE  [BAR  ]NAME
+//
+// i.e. branch glyphs come FIRST, then size, then bar (when --bars), then
+// basename. The operand-root row (rendered separately by renderTreeOperandRow)
+// has no prefix.
 func renderTreeRow(w io.Writer, r Row, fullPrefix string, sectionMax int64, opts TreeOpts) error {
 	switch x := r.(type) {
 	case *model.DirNode:
@@ -190,14 +197,14 @@ func renderTreeRow(w io.Writer, r Row, fullPrefix string, sectionMax int64, opts
 		}
 		// Use basename only for tree (the prefix gives full path context).
 		name := lastSegment(x.Path)
-		_, err := fmt.Fprintf(w, "%s  %s%s%s\n", treeFormatBytes(x.Bytes, opts), barPart, fullPrefix, name)
+		_, err := fmt.Fprintf(w, "%s%s  %s%s\n", fullPrefix, treeFormatBytes(x.Bytes, opts), barPart, name)
 		return err
 	case *model.LeafResult:
 		barPart := ""
 		if opts.Bars {
 			barPart = Bar(x.Bytes, sectionMax) + "  "
 		}
-		_, err := fmt.Fprintf(w, "%s  %s%s%s\n", treeFormatBytes(x.Bytes, opts), barPart, fullPrefix, x.Name)
+		_, err := fmt.Fprintf(w, "%s%s  %s%s\n", fullPrefix, treeFormatBytes(x.Bytes, opts), barPart, x.Name)
 		return err
 	default:
 		return fmt.Errorf("tree: unknown row type %T", r)

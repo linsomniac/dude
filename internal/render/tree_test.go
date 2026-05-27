@@ -100,12 +100,13 @@ func TestTreeIndentation(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
+	// SPEC § 9.2 column order: <prefix>SIZE  NAME.
 	// f1 (100) sorts before f2 (50) under KeySize desc; f1 = ├── , f2 = └── .
-	if !strings.Contains(out, "├── f1") {
-		t.Errorf("expected '├── f1' (mid-child branch); got:\n%s", out)
+	if !strings.Contains(out, "├── 100  f1") {
+		t.Errorf("expected '├── 100  f1' (prefix-first); got:\n%s", out)
 	}
-	if !strings.Contains(out, "└── f2") {
-		t.Errorf("expected '└── f2' (last-child branch); got:\n%s", out)
+	if !strings.Contains(out, "└── 50  f2") {
+		t.Errorf("expected '└── 50  f2' (prefix-first); got:\n%s", out)
 	}
 }
 
@@ -218,10 +219,11 @@ func TestTreeTopN(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "├── a") || !strings.Contains(out, "└── b") {
-		t.Errorf("expected top-2 [a, b]; got:\n%s", out)
+	// Column order: <prefix>SIZE  NAME (PHASE_3.md § 4.5 / SPEC § 9.2).
+	if !strings.Contains(out, "├── 300  a") || !strings.Contains(out, "└── 200  b") {
+		t.Errorf("expected top-2 ['├── 300  a', '└── 200  b']; got:\n%s", out)
 	}
-	if strings.Contains(out, "── c") {
+	if strings.Contains(out, "  c\n") && strings.Contains(out, "100  c") {
 		t.Errorf("top=2 should drop 'c'; got:\n%s", out)
 	}
 }
