@@ -23,6 +23,7 @@ import (
 	"github.com/jafo/dude/internal/render"
 	"github.com/jafo/dude/internal/units"
 	"github.com/jafo/dude/internal/version"
+	"github.com/jafo/dude/internal/walk"
 	"github.com/jafo/dude/internal/walk/stdlib"
 )
 
@@ -50,6 +51,7 @@ type runOpts struct {
 	tree           bool
 	depth          int
 	histo          []string
+	walker         string
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -145,6 +147,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVar(&rootOpts.tree, "tree", false, "Tree output (indented hierarchy)")
 	rootCmd.Flags().IntVar(&rootOpts.depth, "depth", 3, "Max depth for tree output (default 3)")
 	rootCmd.Flags().StringSliceVar(&rootOpts.histo, "histo", nil, "Append histogram block: size,ext,tree,all (repeatable)")
+	rootCmd.Flags().StringVar(&rootOpts.walker, "walker", "auto", "Walker implementation: auto|linux|stdlib")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -181,6 +184,12 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 	}
 	// PHASE_3.md § 4.8 step 1: --histo validation.
 	histoSet, err := parseHistoSet(rootOpts.histo)
+	if err != nil {
+		_, _ = fmt.Fprintln(out.stderr, err.Error())
+		return &exitCodeError{code: 1, err: err}
+	}
+	// PHASE_4.md § 4.8: --walker validation + resolution.
+	resolvedWalker, err := resolveWalker(rootOpts.walker)
 	if err != nil {
 		_, _ = fmt.Fprintln(out.stderr, err.Error())
 		return &exitCodeError{code: 1, err: err}
@@ -304,7 +313,25 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 	}()
 
 	// Step 8: per-operand dispatch.
-	walker := stdlib.NewWalker()
+	// PHASE_4.md § 4.8: select the walker implementation based on the
+	// already-validated resolvedWalker (always "linux" or "stdlib").
+	var walker walk.Walker
+	switch resolvedWalker {
+	case "linux":
+		if !linuxWalkerAvailable() {
+			// Unreachable on the happy path — resolveWalker rejects
+			// --walker=linux on non-linux at flag-validation time.
+			// Defensive check in case a future refactor bypasses
+			// validation.
+			err := fmt.Errorf("--walker=linux is not built into this binary")
+			cw.Errf("%s", err.Error())
+			return &exitCodeError{code: 1, err: err}
+		}
+		walker = newLinuxWalker()
+	default:
+		// "stdlib" (the only other resolved value).
+		walker = stdlib.NewWalker()
+	}
 	walker.SetPermReporter(cw.ReportPerm)
 	walker.SetVerboseLogger(func(path string, err error) {
 		cw.ReportVerbose("walk error: %s: %v", path, err)
@@ -474,6 +501,30 @@ func parseHistoSet(values []string) (*histo.Set, error) {
 		set.Tree = &histo.Tree{}
 	}
 	return set, nil
+}
+
+// resolveWalker validates the --walker flag and returns the concrete
+// walker name ("linux" or "stdlib") that the dispatch will use. "auto"
+// resolves to "linux" on linux and "stdlib" elsewhere. "linux" on a
+// non-linux build is rejected with a descriptive error so the CLI
+// surfaces it at flag-validation time (PHASE_4.md § 4.8).
+func resolveWalker(name string) (string, error) {
+	switch name {
+	case "auto":
+		if runtime.GOOS == "linux" {
+			return "linux", nil
+		}
+		return "stdlib", nil
+	case "linux":
+		if runtime.GOOS != "linux" {
+			return "", fmt.Errorf("--walker=linux is only available on linux (this binary was built for %s)", runtime.GOOS)
+		}
+		return "linux", nil
+	case "stdlib":
+		return "stdlib", nil
+	default:
+		return "", fmt.Errorf("invalid --walker=%q (want: auto|linux|stdlib)", name)
+	}
 }
 
 // progressMode is the parsed `--progress=...` value.

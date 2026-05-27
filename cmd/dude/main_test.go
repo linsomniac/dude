@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -1298,6 +1299,93 @@ func TestInvalidProgressValueExitsOne(t *testing.T) {
 				t.Errorf("%s stderr missing 'invalid --progress'; got: %q", val, stderr.String())
 			}
 		})
+	}
+}
+
+// PHASE_4.md § 4.8: --walker flag parse + validation + resolution.
+
+func TestWalkerFlagParses(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{}, "auto"}, // default
+		{[]string{"--walker=linux"}, "linux"},
+		{[]string{"--walker=stdlib"}, "stdlib"},
+		{[]string{"--walker=auto"}, "auto"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			resetFlags()
+			dir := t.TempDir()
+			args := append([]string{}, tc.args...)
+			args = append(args, dir)
+			var stdout, stderr bytes.Buffer
+			if code := execute(args, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+				t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+			}
+			if rootOpts.walker != tc.want {
+				t.Errorf("rootOpts.walker = %q; want %q", rootOpts.walker, tc.want)
+			}
+		})
+	}
+}
+
+func TestWalkerFlagInvalid(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{"--walker=foo", dir}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Errorf("exit=%d; want 1", code)
+	}
+	if !strings.Contains(stderr.String(), `invalid --walker="foo"`) {
+		t.Errorf("stderr missing invalid-walker message; got: %q", stderr.String())
+	}
+}
+
+func TestWalkerAutoResolves(t *testing.T) {
+	got, err := resolveWalker("auto")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	want := "stdlib"
+	if runtime.GOOS == "linux" {
+		want = "linux"
+	}
+	if got != want {
+		t.Errorf("resolveWalker(auto) on %s = %q; want %q", runtime.GOOS, got, want)
+	}
+}
+
+func TestWalkerLinuxOnNonLinux(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("skipping non-linux check on linux")
+	}
+	_, err := resolveWalker("linux")
+	if err == nil {
+		t.Fatal("err = nil; want platform-mismatch error")
+	}
+	if !strings.Contains(err.Error(), "only available on linux") {
+		t.Errorf("err = %v; want 'only available on linux'", err)
+	}
+}
+
+func TestWalkerStdlibAlways(t *testing.T) {
+	got, err := resolveWalker("stdlib")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if got != "stdlib" {
+		t.Errorf("got %q; want stdlib", got)
+	}
+}
+
+func TestNewLinuxWalkerAvailability(t *testing.T) {
+	want := runtime.GOOS == "linux"
+	if linuxWalkerAvailable() != want {
+		t.Errorf("linuxWalkerAvailable() = %v; want %v on %s", linuxWalkerAvailable(), want, runtime.GOOS)
 	}
 }
 
