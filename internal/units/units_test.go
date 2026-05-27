@@ -52,3 +52,63 @@ func TestBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatSI(t *testing.T) {
+	cases := []struct {
+		n    int64
+		want string
+	}{
+		{0, "0 B"},
+		{1, "1 B"},
+		{999, "999 B"},
+		{1000, "1.0 kB"},
+		{1024, "1.0 kB"}, // SI: 1024 / 1000 = 1.024 → "1.0 kB"
+		{1500, "1.5 kB"},
+		{1_000_000, "1.0 MB"},
+		{1_000_000_000, "1.0 GB"},
+		{12_300_000_000, "12.3 GB"},
+		{-1000, "-1.0 kB"},
+	}
+	for _, tc := range cases {
+		if got := FormatSI(tc.n, 0); got != tc.want {
+			t.Errorf("FormatSI(%d, 0) = %q; want %q", tc.n, got, tc.want)
+		}
+	}
+}
+
+func TestFormatSIVsIEC(t *testing.T) {
+	// At 1024, IEC = 1.0 KiB, SI = 1.0 kB. Casing matters.
+	if got := Format(1024, 0); got != "1.0 KiB" {
+		t.Errorf("IEC(1024)=%q", got)
+	}
+	if got := FormatSI(1024, 0); got != "1.0 kB" {
+		t.Errorf("SI(1024)=%q", got)
+	}
+	// At 1000, IEC = "1000 B" (below 1024 threshold), SI = "1.0 kB".
+	if got := Format(1000, 0); got != "1000 B" {
+		t.Errorf("IEC(1000)=%q", got)
+	}
+	if got := FormatSI(1000, 0); got != "1.0 kB" {
+		t.Errorf("SI(1000)=%q", got)
+	}
+}
+
+func TestFormatModeDispatch(t *testing.T) {
+	cases := []struct {
+		m    Mode
+		n    int64
+		want string
+	}{
+		{ModeIEC, 1024, "1.0 KiB"},
+		{ModeSI, 1024, "1.0 kB"},
+		{ModeBytes, 1024, "1024"},
+		{ModeIEC, 0, "0 B"},
+		{ModeSI, 0, "0 B"},
+		{ModeBytes, 0, "0"},
+	}
+	for _, tc := range cases {
+		if got := FormatMode(tc.m, tc.n, 0); got != tc.want {
+			t.Errorf("FormatMode(%v, %d, 0) = %q; want %q", tc.m, tc.n, got, tc.want)
+		}
+	}
+}

@@ -1,10 +1,27 @@
 package render
 
 import (
+	"fmt"
 	"sort"
 
 	"github.com/jafo/dude/internal/model"
 )
+
+// ParseSortOpts converts CLI strings (`--sort=...`, `--reverse`) into
+// a SortOpts. Returns an error for unknown keys; callers should print
+// + exit 1 (matches PHASE_2.md § 4.10).
+func ParseSortOpts(key string, reverse bool) (SortOpts, error) {
+	switch key {
+	case "", "size":
+		return SortOpts{Key: KeySize, Reverse: reverse}, nil
+	case "name":
+		return SortOpts{Key: KeyName, Reverse: reverse}, nil
+	case "count":
+		return SortOpts{Key: KeyCount, Reverse: reverse}, nil
+	default:
+		return SortOpts{}, fmt.Errorf("invalid --sort=%q (want: size|name|count)", key)
+	}
+}
 
 // SortKey selects the primary sort field for the renderer. Phase 1 wires
 // only KeySize (the default); KeyName / KeyCount are exercised by tests

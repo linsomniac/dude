@@ -295,11 +295,20 @@ func TestE2E_TenXRerunBitIdentity(t *testing.T) {
 	// Flag combos that affect stable-subset output. (--top truncates
 	// rows; we test the un-truncated path here. --verbose only changes
 	// stderr.)
+	//
+	// AIDEV-NOTE: Phase 2 adds --si, --sort=name, --sort=count, --reverse.
+	// All are orthogonal — they don't change accounted bytes — so the
+	// 10× rerun bit-identity contract applies (PHASE_2.md § 4.12 step 8).
 	flagCombos := [][]string{
 		{"--bytes"},
 		{"--human"},
 		{"--bytes", "--apparent-size"},
 		{"--human", "--apparent-size"},
+		{"--si"},
+		{"--sort=name"},
+		{"--sort=count"},
+		{"--reverse"},
+		{"--sort=name", "--reverse"},
 	}
 	for _, f := range phase1Fixtures() {
 		f := f

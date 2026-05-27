@@ -16,13 +16,15 @@ type FlatOpts struct {
 	// ApparentSize is informational here (the reducer has already applied
 	// the mode); kept so renderers can stamp the output if they want.
 	ApparentSize bool
-	// BytesMode prints raw int64 byte counts instead of IEC.
-	BytesMode bool
+	// UnitsMode picks the size-display format: IEC (default), SI, or raw
+	// bytes (PHASE_2.md § 4.7). JSON output is unaffected — schema v1
+	// always emits raw int64.
+	UnitsMode units.Mode
 	// TopN truncates each section's row list to the top N rows; 0 = no
 	// truncation. Truncation does NOT change the section's or run-wide
 	// totals (PHASE_1.md § 6 DoD).
 	TopN int
-	// Sort is the per-section comparator. Phase 1 hardcodes KeySize desc.
+	// Sort is the per-section comparator.
 	Sort SortOpts
 }
 
@@ -139,10 +141,7 @@ func renderRow(w io.Writer, r Row, opts FlatOpts) error {
 }
 
 func formatBytes(n int64, opts FlatOpts) string {
-	if opts.BytesMode {
-		return units.Bytes(n, 0)
-	}
-	return units.Format(n, 0)
+	return units.FormatMode(opts.UnitsMode, n, 0)
 }
 
 func renderFooter(w io.Writer, result *reduce.Result, opts FlatOpts, startedAt time.Time) error {

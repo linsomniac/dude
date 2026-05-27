@@ -19,6 +19,7 @@ import (
 	"github.com/jafo/dude/internal/model"
 	"github.com/jafo/dude/internal/reduce"
 	"github.com/jafo/dude/internal/render"
+	"github.com/jafo/dude/internal/units"
 	"github.com/jafo/dude/internal/version"
 	"github.com/jafo/dude/internal/walk/stdlib"
 )
@@ -27,11 +28,14 @@ import (
 type runOpts struct {
 	bytesMode    bool
 	human        bool
+	si           bool
 	topN         int
 	apparentSize bool
 	jsonOutput   bool
 	workers      int
 	verbose      bool
+	sortKey      string
+	reverse      bool
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -107,11 +111,14 @@ func buildRootCmd(out outputs) *cobra.Command {
 	// Output flags.
 	rootCmd.Flags().BoolVar(&rootOpts.human, "human", true, "Human-readable sizes (default; --bytes to disable)")
 	rootCmd.Flags().BoolVar(&rootOpts.bytesMode, "bytes", false, "Raw bytes")
+	rootCmd.Flags().BoolVar(&rootOpts.si, "si", false, "Use SI (1000) prefixes instead of IEC (1024)")
 	rootCmd.Flags().IntVarP(&rootOpts.topN, "top", "n", 0, "Show only the top N entries per section (0 = no limit)")
 	rootCmd.Flags().BoolVar(&rootOpts.apparentSize, "apparent-size", false, "Sum st_size instead of st_blocks*512")
 	rootCmd.Flags().BoolVar(&rootOpts.jsonOutput, "json", false, "Emit JSON output")
 	rootCmd.Flags().IntVar(&rootOpts.workers, "workers", runtime.NumCPU(), "Walker concurrency")
 	rootCmd.Flags().BoolVar(&rootOpts.verbose, "verbose", false, "Per-entry error logging")
+	rootCmd.Flags().StringVar(&rootOpts.sortKey, "sort", "size", "Sort key: size|name|count")
+	rootCmd.Flags().BoolVarP(&rootOpts.reverse, "reverse", "r", false, "Reverse primary sort order")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -129,6 +136,11 @@ func runDude(args []string, out outputs) error {
 	// Step 1: defaults + validation.
 	if rootOpts.workers < 1 {
 		return &exitCodeError{code: 1, err: fmt.Errorf("--workers must be >= 1; got %d", rootOpts.workers)}
+	}
+	sortOpts, err := render.ParseSortOpts(rootOpts.sortKey, rootOpts.reverse)
+	if err != nil {
+		_, _ = fmt.Fprintln(out.stderr, err.Error())
+		return &exitCodeError{code: 1, err: err}
 	}
 	if len(args) == 0 {
 		args = []string{"."}
@@ -220,7 +232,7 @@ func runDude(args []string, out outputs) error {
 	for i, rd := range roots {
 		normalizedOperands[i] = rd.Spec.Path
 	}
-	if renderErr := renderResult(out.stdout, result, normalizedOperands, startedAt); renderErr != nil {
+	if renderErr := renderResult(out.stdout, result, normalizedOperands, sortOpts, startedAt); renderErr != nil {
 		// Step 12.3/4: classify write error.
 		if errors.Is(renderErr, syscall.EPIPE) {
 			return nil // exit 0
@@ -239,18 +251,36 @@ func runDude(args []string, out outputs) error {
 }
 
 // renderResult dispatches to JSON or flat based on flags.
-func renderResult(w io.Writer, result *reduce.Result, operands []string, startedAt time.Time) error {
+//
+// AIDEV-NOTE: JSON output is unaffected by --si / --bytes / --human —
+// SPEC § 9.4 schema v1 always emits raw int64. The units mode only
+// influences flat rendering (PHASE_2.md § 4.7).
+func renderResult(w io.Writer, result *reduce.Result, operands []string, sortOpts render.SortOpts, startedAt time.Time) error {
 	if rootOpts.jsonOutput {
 		return render.JSON(w, result, operands, render.JSONOpts{
 			TopN: rootOpts.topN,
-			Sort: render.SortOpts{Key: render.KeySize},
+			Sort: sortOpts,
 		}, startedAt)
 	}
 	return render.Flat(w, result, render.FlatOpts{
-		BytesMode: rootOpts.bytesMode,
+		UnitsMode: chooseUnitsMode(rootOpts.bytesMode, rootOpts.si),
 		TopN:      rootOpts.topN,
-		Sort:      render.SortOpts{Key: render.KeySize},
+		Sort:      sortOpts,
 	}, startedAt)
+}
+
+// chooseUnitsMode picks the flat-renderer display format. --bytes wins
+// (raw int64), then --si (1000-based), else IEC (1024-based). --human
+// is the implicit default and doesn't need to be tested directly here.
+func chooseUnitsMode(bytesMode, si bool) units.Mode {
+	switch {
+	case bytesMode:
+		return units.ModeBytes
+	case si:
+		return units.ModeSI
+	default:
+		return units.ModeIEC
+	}
 }
 
 // prepareOperand normalizes one operand and pre-stats it into a

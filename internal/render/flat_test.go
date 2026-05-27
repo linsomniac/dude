@@ -9,6 +9,7 @@ import (
 
 	"github.com/jafo/dude/internal/model"
 	"github.com/jafo/dude/internal/reduce"
+	"github.com/jafo/dude/internal/units"
 )
 
 // runReducer is a tiny helper that runs reduce.New + Run on an inline batch
@@ -42,7 +43,7 @@ func TestFlatSingleDirRoot(t *testing.T) {
 	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
 
 	var buf bytes.Buffer
-	if err := Flat(&buf, result, FlatOpts{BytesMode: true, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -85,7 +86,7 @@ func TestFlatMultiOperandWithAttribution(t *testing.T) {
 	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
 
 	var buf bytes.Buffer
-	if err := Flat(&buf, result, FlatOpts{BytesMode: true, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -118,7 +119,7 @@ func TestFlatInterruptedFooter(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := Flat(&buf, result, FlatOpts{BytesMode: true, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(buf.String(), "(interrupted)") {
@@ -142,7 +143,7 @@ func TestFlatTopNTruncates(t *testing.T) {
 	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
 
 	var buf bytes.Buffer
-	if err := Flat(&buf, result, FlatOpts{BytesMode: true, TopN: 3, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, TopN: 3, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -191,7 +192,7 @@ func TestFlatNonDirRootAttributedTo(t *testing.T) {
 	}
 	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
 	var buf bytes.Buffer
-	if err := Flat(&buf, result, FlatOpts{BytesMode: true, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(buf.String(), "(root inode attributed to operand: .)") {
@@ -208,7 +209,7 @@ func TestFlatHeaderAndDivider(t *testing.T) {
 	}
 	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
 	var buf bytes.Buffer
-	if err := Flat(&buf, result, FlatOpts{BytesMode: true, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -232,7 +233,7 @@ func TestFlatNonDirRoot(t *testing.T) {
 	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
 
 	var buf bytes.Buffer
-	if err := Flat(&buf, result, FlatOpts{BytesMode: true, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+	if err := Flat(&buf, result, FlatOpts{UnitsMode: units.ModeBytes, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()

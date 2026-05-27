@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/jafo/dude/internal/render"
 )
 
 // resetFlags clears rootOpts between tests so flag state from one test
@@ -205,6 +207,120 @@ func extractFooterBytes(t *testing.T, out string) string {
 	}
 	t.Fatalf("no footer in output:\n%s", out)
 	return ""
+}
+
+func TestInvalidSortKeyExitsOne(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{"--sort=garbage", dir}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Errorf("exit code = %d; want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "invalid --sort") {
+		t.Errorf("stderr missing 'invalid --sort'; got: %q", stderr.String())
+	}
+}
+
+func TestSIFormatsOutput(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	// Write a file > 1000 bytes so SI formatting kicks in.
+	if err := os.WriteFile(filepath.Join(dir, "big"), make([]byte, 1500), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--si", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "kB") {
+		t.Errorf("--si output missing kB unit; got:\n%s", out)
+	}
+	if strings.Contains(out, "KiB") {
+		t.Errorf("--si output contains IEC KiB unit; got:\n%s", out)
+	}
+}
+
+func TestSIDoesNotAffectJSON(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), make([]byte, 1500), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		_ = execute(args, outputs{stdout: &stdout, stderr: &stderr})
+		return stdout.String()
+	}
+	plain := run("--json", dir)
+	si := run("--json", "--si", dir)
+	// Strip volatile so started_at / elapsed_ms don't diverge.
+	pStripped, err := render.StripVolatile([]byte(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sStripped, err := render.StripVolatile([]byte(si))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pStripped, sStripped) {
+		t.Errorf("--json with --si differs from --json without:\nplain:\n%s\nsi:\n%s", pStripped, sStripped)
+	}
+}
+
+func TestSortFlagAffectsRowOrder(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	// Three files with discriminating names + sizes.
+	if err := os.WriteFile(filepath.Join(dir, "alpha"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bravo"), make([]byte, 50), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "charlie"), make([]byte, 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// --sort=name: alpha, bravo, charlie (lex ASC).
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--bytes", "--sort=name", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if iA, iB, iC := orderOf(stdout.String(), "alpha", "bravo", "charlie"); iA >= iB || iB >= iC {
+		t.Errorf("--sort=name: expected alpha < bravo < charlie; got positions %d, %d, %d\nout:\n%s",
+			iA, iB, iC, stdout.String())
+	}
+	// --sort=name --reverse: charlie, bravo, alpha (lex DESC).
+	resetFlags()
+	stdout.Reset()
+	stderr.Reset()
+	if code := execute([]string{"--bytes", "--sort=name", "-r", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if iA, iB, iC := orderOf(stdout.String(), "alpha", "bravo", "charlie"); iC >= iB || iB >= iA {
+		t.Errorf("--sort=name -r: expected charlie < bravo < alpha; got positions %d, %d, %d\nout:\n%s",
+			iA, iB, iC, stdout.String())
+	}
+	// Default (size desc): charlie, alpha, bravo (200, 100, 50).
+	resetFlags()
+	stdout.Reset()
+	stderr.Reset()
+	if code := execute([]string{"--bytes", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if iA, iB, iC := orderOf(stdout.String(), "alpha", "bravo", "charlie"); iC >= iA || iA >= iB {
+		t.Errorf("default size desc: expected charlie < alpha < bravo; got positions %d, %d, %d\nout:\n%s",
+			iA, iB, iC, stdout.String())
+	}
+}
+
+// orderOf returns the byte-offsets of substrings a, b, c in s. Caller
+// passes them in order they expect; returned -1 means not found.
+func orderOf(s, a, b, c string) (int, int, int) {
+	return strings.Index(s, a), strings.Index(s, b), strings.Index(s, c)
 }
 
 // Compile-time check that the test helpers are unexported but reachable.

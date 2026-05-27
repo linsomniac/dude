@@ -1,6 +1,7 @@
-// Package units formats accounted byte counts for human display. Phase 1
-// supports IEC (KiB / MiB / GiB / ...) and raw bytes; SI is Phase 2.
-// See SPEC.md § 9.1 / PHASE_1.md § 4.9.
+// Package units formats accounted byte counts for human display.
+// Supports three modes: IEC (KiB / MiB / GiB / ..., 1024-based), SI
+// (kB / MB / GB / ..., 1000-based), and raw bytes. See SPEC.md § 9.1 /
+// PHASE_1.md § 4.9 / PHASE_2.md § 4.7.
 package units
 
 import (
@@ -48,10 +49,78 @@ func Format(n int64, width int) string {
 	return pad(fmt.Sprintf("%s%.1f %s", sign, val, suffixes[exp]), width)
 }
 
+// FormatSI formats n as an SI-prefixed (1000-based) string with one
+// decimal place: "12.3 MB", "1.0 kB". Note the lowercase "kB" — SI
+// convention (kilo is lowercase k); IEC uses uppercase "KiB". Padding
+// follows the same width rule as Format.
+//
+// Edge cases:
+//
+//	0     → "0 B"
+//	999   → "999 B"
+//	1000  → "1.0 kB"
+//	1024  → "1.0 kB"   (still in [1000, 10000) of base 1000)
+func FormatSI(n int64, width int) string {
+	const unit = 1000
+	suffixes := []string{"B", "kB", "MB", "GB", "TB", "PB", "EB"}
+
+	var (
+		neg = false
+		abs = n
+	)
+	if n < 0 {
+		neg = true
+		abs = -n
+	}
+
+	if abs < unit {
+		return pad(formatInt(abs, neg, "B"), width)
+	}
+	div := int64(unit)
+	exp := 1
+	for n2 := abs / unit; n2 >= unit && exp < len(suffixes)-1; n2 /= unit {
+		div *= unit
+		exp++
+	}
+	val := float64(abs) / float64(div)
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	return pad(fmt.Sprintf("%s%.1f %s", sign, val, suffixes[exp]), width)
+}
+
 // Bytes formats n as a raw decimal integer right-padded to at least width
 // characters. Width ≤ 0 means no padding.
 func Bytes(n int64, width int) string {
 	return pad(strconv.FormatInt(n, 10), width)
+}
+
+// Mode selects between the IEC, SI, and raw-bytes display formats. The
+// CLI sets it from --bytes / --human / --si; renderers thread it
+// through. JSON output does NOT consult Mode (machine consumers always
+// see raw int64) — see PHASE_2.md § 4.7.
+type Mode int
+
+const (
+	// ModeIEC formats with 1024-based prefixes (KiB / MiB / ...). Default.
+	ModeIEC Mode = iota
+	// ModeSI formats with 1000-based prefixes (kB / MB / ...). --si.
+	ModeSI
+	// ModeBytes emits raw int64. --bytes.
+	ModeBytes
+)
+
+// FormatMode dispatches to Format / FormatSI / Bytes based on m.
+func FormatMode(m Mode, n int64, width int) string {
+	switch m {
+	case ModeSI:
+		return FormatSI(n, width)
+	case ModeBytes:
+		return Bytes(n, width)
+	default:
+		return Format(n, width)
+	}
 }
 
 func formatInt(abs int64, neg bool, suffix string) string {
