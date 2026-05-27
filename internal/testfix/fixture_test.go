@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jafo/dude/internal/histo"
@@ -644,5 +645,141 @@ func TestPredictWithHistoCountConservation(t *testing.T) {
 				t.Errorf("count-conservation broken: Σ size.count=%d vs totals.files=%d", sum, result.Totals.Files)
 			}
 		})
+	}
+}
+
+// TestPredictWithHistoRoundTripMatrix: comprehensive oracle vs reducer
+// histogram round-trip across (fixture × histogram × -l × --shallow).
+// Catches the codex M4 finding (shallow gate overcounting under
+// overlapping operands).
+func TestPredictWithHistoRoundTripMatrix(t *testing.T) {
+	type fix struct {
+		name     string
+		spec     func() *testfix.Spec
+		operands func(root string) []string
+	}
+	fixtures := []fix{
+		{name: "SmallFlatTree", spec: testfix.NewSmallFlatTree,
+			operands: func(r string) []string { return []string{r} }},
+		{name: "HardlinkAcrossDirs", spec: testfix.NewHardlinkAcrossDirs,
+			operands: func(r string) []string { return []string{r} }},
+		{name: "OverlappingDirOperands", spec: testfix.NewOverlappingDirOperands,
+			operands: func(r string) []string { return []string{r, filepath.Join(r, "sub")} }},
+		{name: "HardlinkAcrossRoots", spec: testfix.NewHardlinkAcrossRoots,
+			operands: func(r string) []string {
+				return []string{filepath.Join(r, "alpha"), filepath.Join(r, "beta")}
+			}},
+	}
+	type combo struct {
+		name       string
+		mode       testfix.Mode
+		countLinks bool
+		shallow    bool
+	}
+	combos := []combo{
+		{"default", testfix.ModeDisk, false, false},
+		{"countlinks", testfix.ModeDisk.CountLinks(), true, false},
+		{"shallow", testfix.ModeDisk.Shallow(), false, true},
+		{"countlinks+shallow", testfix.ModeDisk.CountLinks().Shallow(), true, true},
+	}
+	histoSets := [][]string{{"size"}, {"ext"}, {"tree"}, {"size", "ext", "tree"}}
+
+	for _, fx := range fixtures {
+		fx := fx
+		for _, co := range combos {
+			co := co
+			for _, hs := range histoSets {
+				hs := hs
+				name := fx.name + "/" + co.name + "/" + strings.Join(hs, "-")
+				t.Run(name, func(t *testing.T) {
+					spec := fx.spec()
+					built := spec.Build(t)
+					operands := fx.operands(built.Root)
+
+					pred := built.Oracle.PredictWithHisto(operands,
+						testfix.OracleOpts{Mode: co.mode, HistoSet: hs})
+					if pred.Histo == nil {
+						t.Fatalf("PredictWithHisto returned nil Histo")
+					}
+
+					reducerHs := &histo.Set{}
+					for _, id := range hs {
+						switch id {
+						case "size":
+							reducerHs.Size = &histo.Size{}
+						case "ext":
+							reducerHs.Ext = &histo.Ext{}
+						case "tree":
+							reducerHs.Tree = &histo.Tree{}
+						}
+					}
+					ropts := reduce.ReducerOptions{
+						RenderDepth: 5,
+						CountLinks:  co.countLinks,
+						Shallow:     co.shallow,
+						Histo:       reducerHs,
+					}
+					wopts := model.WalkOptions{Workers: 1}
+					result := runDude(t, built.Root, operands, wopts, ropts)
+					_ = result
+
+					if pred.Histo.Size != nil && reducerHs.Size != nil {
+						if pred.Histo.Size.Counts != reducerHs.Size.Counts {
+							t.Errorf("Size.Counts mismatch:\n predicted=%v\n actual=%v",
+								pred.Histo.Size.Counts, reducerHs.Size.Counts)
+						}
+						if pred.Histo.Size.Bytes != reducerHs.Size.Bytes {
+							t.Errorf("Size.Bytes mismatch:\n predicted=%v\n actual=%v",
+								pred.Histo.Size.Bytes, reducerHs.Size.Bytes)
+						}
+					}
+					if pred.Histo.Ext != nil && reducerHs.Ext != nil {
+						compareExt(t, pred.Histo.Ext, reducerHs.Ext)
+					}
+					if pred.Histo.Tree != nil && reducerHs.Tree != nil {
+						if pred.Histo.Tree.DepthCounts != reducerHs.Tree.DepthCounts {
+							t.Errorf("Tree.DepthCounts mismatch:\n predicted=%v\n actual=%v",
+								pred.Histo.Tree.DepthCounts, reducerHs.Tree.DepthCounts)
+						}
+						if pred.Histo.Tree.FanoutBuckets != reducerHs.Tree.FanoutBuckets {
+							t.Errorf("Tree.FanoutBuckets mismatch:\n predicted=%v\n actual=%v",
+								pred.Histo.Tree.FanoutBuckets, reducerHs.Tree.FanoutBuckets)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// compareExt asserts the two Ext maps have identical entries (Count + Bytes
+// per extension).
+func compareExt(t *testing.T, want, got *histo.Ext) {
+	t.Helper()
+	if len(want.Stats) != len(got.Stats) {
+		t.Errorf("Ext.Stats len: predicted=%d actual=%d\npred=%+v\nactual=%+v",
+			len(want.Stats), len(got.Stats), want.Stats, got.Stats)
+		return
+	}
+	for k, ws := range want.Stats {
+		gs := got.Stats[k]
+		if gs == nil {
+			t.Errorf("Ext.Stats[%q]: predicted=%+v actual=missing", k, ws)
+			continue
+		}
+		if ws.Count != gs.Count || ws.Bytes != gs.Bytes {
+			t.Errorf("Ext.Stats[%q]: predicted=%+v actual=%+v", k, ws, gs)
+		}
+	}
+}
+
+// TestPredictBackwardCompat: plain Predict() still returns Histo == nil
+// (PHASE_3.md § 4.9 API split).
+func TestPredictBackwardCompat(t *testing.T) {
+	spec := testfix.NewSmallFlatTree()
+	built := spec.Build(t)
+	pred := built.Oracle.Predict([]string{built.Root}, testfix.ModeDisk)
+	if pred.Histo != nil {
+		t.Errorf("Predict (without WithHisto) leaked Histo: %+v", pred.Histo)
 	}
 }

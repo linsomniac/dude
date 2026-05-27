@@ -1241,12 +1241,6 @@ func (o *Oracle) PredictWithHisto(operands []string, opts OracleOpts) *ExpectedS
 			}
 		}
 	}
-	// Operand-path set for shallow leaf gating.
-	operandPaths := make(map[string]bool, len(opCtxs))
-	for _, p := range opCtxs {
-		operandPaths[p] = true
-	}
-
 	// Reach set: leaves & dirs accessible from any dir operand (and the
 	// non-dir-operand leaves themselves).
 	leafSightings := make(map[string][]sighting)
@@ -1306,16 +1300,19 @@ func (o *Oracle) PredictWithHisto(operands []string, opts OracleOpts) *ExpectedS
 				if !isOwner {
 					continue
 				}
-				// Shallow gate: only operand-root direct children contribute.
+				// Shallow gate: only direct children of THIS sighting's
+				// operand root contribute. Matches the reducer's
+				// `s.Leaf.Parent.Depth == 0` check against the specific
+				// owning sighting (PHASE_3.md § 4.2.2); a global
+				// operand-path set would over-count when a child operand
+				// overlaps a parent operand's tree.
 				if opts.Mode.IsShallow() {
-					parent := filepath.Dir(s.path)
-					if !operandPaths[parent] && s.path != parent {
-						// For non-dir operands, the "parent" check doesn't
-						// apply — the leaf IS the operand root. Allow when
-						// the leaf path is itself an operand.
-						if !operandPaths[s.path] {
+					if opKinds[s.opIdx] == KindDir {
+						if filepath.Dir(s.path) != opCtxs[s.opIdx] {
 							continue
 						}
+					} else if s.path != opCtxs[s.opIdx] {
+						continue
 					}
 				}
 				if set.Size != nil {
