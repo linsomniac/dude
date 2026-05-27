@@ -49,20 +49,43 @@ type Dirent struct {
 	Name []byte // null-stripped, points into getdents buffer
 }
 
-// ParseDirents walks the buffer filled by unix.Getdents and yields one
-// Dirent at a time. `n` is the count returned by Getdents (bytes
-// consumed). `yield` returns false to stop early (e.g. cancellation,
-// or per-batch-cap for batched callers).
+// ParseDirents walks the buffer filled by unix.Getdents and invokes
+// the accept callback for each non-"./.." record. `n` is the count
+// returned by Getdents (bytes consumed by the kernel).
+//
+// **Accept/reject callback contract.** The callback is a PREDICATE,
+// not a "process this and tell me if you want more": its return value
+// is the caller's verdict on whether the parser may advance PAST this
+// record.
+//   - `true` ("accept") — the caller has consumed the record; the
+//     parser advances past it and increments `records`.
+//   - `false` ("reject") — the caller has NOT consumed the record; the
+//     parser stops AT the start of this record (so a follow-up call
+//     with `buf[bytesConsumed:n]` re-yields the same record).
+//
+// Callers MUST gate side-effects accordingly: a callback that mutates
+// state and then returns `false` will cause double-processing on
+// resume. The canonical batched-callers pattern is:
+//
+//	yield := func(d Dirent) bool {
+//	    if batchFull { return false }
+//	    appendToBatch(d)
+//	    return true
+//	}
 //
 // Returns:
-//   - records: the number of records yielded (excludes "." / "..").
+//   - records: the number of records the callback ACCEPTED (returned
+//     true for); excludes "." / ".." (filtered by the parser) and the
+//     rejected record (if any).
 //   - bytesConsumed: the offset into buf immediately after the last
-//     yielded record (or after the last "."/".." filter). Callers that
-//     want to resume parsing call again with buf[bytesConsumed:n].
-//   - err: a parser error (malformed dirent), or nil. On yield-false,
-//     err is nil (NOT io.EOF — Phase 5 M1 redesign removed the EOF
-//     sentinel because "caller asked to stop" is not an end-of-input
-//     condition).
+//     accepted record (or after the last "."/".." filter). On a clean
+//     end-of-buffer this equals `n`. On callback-rejection this is
+//     the offset at the START of the rejected record. Callers that
+//     want to resume parsing call again with `buf[bytesConsumed:n]`.
+//   - err: a parser error (malformed dirent), or nil. On
+//     callback-rejection, err is nil (NOT io.EOF — Phase 5 M1
+//     redesign removed the EOF sentinel because "caller rejected" is
+//     not an end-of-input condition).
 //
 // Endianness: getdents64 writes native-endian scalars (the syscall is
 // kernel-internal struct copy — no on-wire conversion). Use
@@ -185,7 +208,7 @@ func ReadDirents(walkCtx context.Context, fd int, buf []byte) (int, error) {
 	}
 }
 
-// ReadDirentsFn is the function the walkers actually call. Production
-// uses ReadDirents; tests can override (see linux/walker_edge_test.go's
-// malformed-dirent injection).
-var ReadDirentsFn = ReadDirents
+// (Test seams are NOT exposed here. Each walker package owns its own
+// readDirentsFn / statAtFn variables bound to lxshared.ReadDirents /
+// lxshared.StatAt, so test injections in one walker can't leak into
+// the other. See linux/seams.go for the linux walker's seams.)

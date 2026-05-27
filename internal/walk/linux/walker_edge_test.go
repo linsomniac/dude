@@ -23,7 +23,7 @@ import (
 
 // PHASE_4.md § 5 M4 — Linux walker error/edge coverage. These tests
 // use a mix of real filesystem fixtures (for cases the OS can produce
-// natively) and the lxshared.ReadDirentsFn / lxshared.StatAtFn test seams (for cases
+// natively) and the readDirentsFn / statAtFn test seams (for cases
 // that need controlled error injection).
 
 // TestWalkerChmod0SubdirEACCES: an unreadable subdir (chmod 0)
@@ -99,7 +99,7 @@ func TestWalkerChmod0SubdirEACCES(t *testing.T) {
 	}
 }
 
-// TestWalkerENOENTRaceViaSeam: when lxshared.StatAtFn returns ENOENT for a
+// TestWalkerENOENTRaceViaSeam: when statAtFn returns ENOENT for a
 // specific entry name (simulating a file deleted between readdir and
 // statx), classifyMetadataErr bumps NotFound++ and routes through the
 // verbose logger.
@@ -114,9 +114,9 @@ func TestWalkerENOENTRaceViaSeam(t *testing.T) {
 
 	// Test seam: when name == "racy", return ENOENT. Otherwise call
 	// the real statAt.
-	origStatAt := lxshared.StatAtFn
-	t.Cleanup(func() { lxshared.StatAtFn = origStatAt })
-	lxshared.StatAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+	origStatAt := statAtFn
+	t.Cleanup(func() { statAtFn = origStatAt })
+	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 		if name == "racy" {
 			return unix.ENOENT
 		}
@@ -167,7 +167,7 @@ func TestWalkerENOENTRaceViaSeam(t *testing.T) {
 	}
 }
 
-// TestWalkerMalformedDirentViaSeam: when lxshared.ReadDirentsFn injects a
+// TestWalkerMalformedDirentViaSeam: when readDirentsFn injects a
 // buffer with a malformed dirent on a NON-ROOT subdir, the
 // parser-failure branch in processJob routes through handleReaddirErr
 // → Other++ exactly once (no double-count) + verbose logger. The
@@ -196,11 +196,11 @@ func TestWalkerMalformedDirentViaSeam(t *testing.T) {
 	// Use an atomic counter that fires the malformed buffer on the
 	// 2nd opener (the subdir). The 1st opener (root) sees normal
 	// kernel results.
-	origRead := lxshared.ReadDirentsFn
-	t.Cleanup(func() { lxshared.ReadDirentsFn = origRead })
+	origRead := readDirentsFn
+	t.Cleanup(func() { readDirentsFn = origRead })
 	calls := atomic.Int64{}
 	subFinishedSwap := atomic.Bool{}
-	lxshared.ReadDirentsFn = func(walkCtx context.Context, fd int, buf []byte) (int, error) {
+	readDirentsFn = func(walkCtx context.Context, fd int, buf []byte) (int, error) {
 		n := calls.Add(1)
 		if n == 1 {
 			// Root's first readdir: real syscall. Returns the
@@ -272,6 +272,101 @@ func TestWalkerMalformedDirentViaSeam(t *testing.T) {
 // identical (Dev, Ino) when a single inode is reached via two paths.
 // The reducer's Phase B dedup is what enforces single-attribution; the
 // walker just emits both.
+// TestWalkerRootReaddirNonPermFatal verifies that a readdir error on
+// the root operand for a non-permission class (malformed dirent here;
+// also covers ENOENT/EIO by extension) routes through SetRootError —
+// i.e. WalkRoot returns a non-nil error and does NOT emit a partial
+// success batch. Phase 5 M1 fixup: codex flagged that a previous
+// rewrite gated SetRootError on IsPermDenied only, which would have
+// allowed root ENOENT/EIO/malformed to return success with partial
+// data.
+func TestWalkerRootReaddirNonPermFatal(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+
+	// Inject a malformed dirent on the ROOT's readdir.
+	origRead := readDirentsFn
+	t.Cleanup(func() { readDirentsFn = origRead })
+	readDirentsFn = func(walkCtx context.Context, fd int, buf []byte) (int, error) {
+		binary.NativeEndian.PutUint64(buf[0:8], 1)
+		binary.NativeEndian.PutUint64(buf[8:16], 0)
+		binary.NativeEndian.PutUint16(buf[16:18], 0) // reclen = 0 → parser error
+		buf[18] = unix.DT_REG
+		return 32, nil
+	}
+
+	w := NewWalker()
+	rs := rootSpecForDir(t, dir)
+	sink := make(chan model.ReducerInput, 16)
+	done := make(chan []model.DirBatch, 1)
+	go func() { done <- drainSink(sink) }()
+	walkErr := w.WalkRoot(context.Background(), model.WalkOptions{Workers: 1}, rs, sink)
+	close(sink)
+	<-done
+
+	if walkErr == nil {
+		t.Fatal("WalkRoot returned nil; want root-fatal error from malformed dirent on root")
+	}
+	if !strings.Contains(walkErr.Error(), "readdir") {
+		t.Errorf("WalkRoot err = %v; want wrapped 'readdir' error", walkErr)
+	}
+}
+
+// TestWalkerNonRootReaddirEACCESMarksUnreadable verifies that a
+// mid-readdir EACCES on a non-root subdir produces a batch with
+// ErrUnreadable: true and PermDenied++. Phase 5 M1 fixup: codex
+// flagged that the rewrite dropped the unreadable flag, breaking
+// cross-walker parity with stdlib.
+func TestWalkerNonRootReaddirEACCESMarksUnreadable(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatalf("Mkdir sub: %v", err)
+	}
+
+	origRead := readDirentsFn
+	t.Cleanup(func() { readDirentsFn = origRead })
+	calls := atomic.Int64{}
+	readDirentsFn = func(walkCtx context.Context, fd int, buf []byte) (int, error) {
+		n := calls.Add(1)
+		if n <= 2 {
+			// Let the root's readdir return normally (yields the "sub" entry + EOF).
+			return lxshared.ReadDirents(walkCtx, fd, buf)
+		}
+		// Subdir's readdir: simulate EACCES mid-read.
+		return 0, unix.EACCES
+	}
+
+	var permCalls atomic.Int64
+	w := NewWalker()
+	w.SetPermReporter(func(path string) { permCalls.Add(1) })
+
+	rs := rootSpecForDir(t, dir)
+	sink := make(chan model.ReducerInput, 16)
+	done := make(chan []model.DirBatch, 1)
+	go func() { done <- drainSink(sink) }()
+	if err := w.WalkRoot(context.Background(), model.WalkOptions{Workers: 1}, rs, sink); err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	close(sink)
+	batches := <-done
+
+	subBatch := findFinalBatch(batches, sub)
+	if subBatch == nil {
+		t.Fatal("no batch for sub")
+	}
+	if !subBatch.ErrUnreadable {
+		t.Errorf("ErrUnreadable = false; want true on mid-readdir EACCES")
+	}
+	if subBatch.Errs.PermDenied != 1 {
+		t.Errorf("PermDenied = %d; want 1", subBatch.Errs.PermDenied)
+	}
+	if permCalls.Load() != 1 {
+		t.Errorf("perm callback called %d; want 1", permCalls.Load())
+	}
+}
+
 func TestWalkerHardlinkAcrossSubdirs(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	dir := t.TempDir()
@@ -726,7 +821,7 @@ func TestWalker_FifoSpecial(t *testing.T) {
 	}
 }
 
-// TestWalker_OneFS_CrossDeviceDir uses the lxshared.StatAtFn seam to simulate a
+// TestWalker_OneFS_CrossDeviceDir uses the statAtFn seam to simulate a
 // directory whose resolved dev != rootDev. Confirms the -x check at
 // processDirent's KindDir branch drops the cross-device dir without
 // pushing a DirJob (no error counter bump per SPEC § 3.6).
@@ -743,10 +838,10 @@ func TestWalker_OneFS_CrossDeviceDir(t *testing.T) {
 	// Seam: rewrite the dev field of statx output for "cross-fs" to a
 	// synthetic device ID different from rootDev. All other entries
 	// stat normally.
-	origStatAt := lxshared.StatAtFn
-	t.Cleanup(func() { lxshared.StatAtFn = origStatAt })
+	origStatAt := statAtFn
+	t.Cleanup(func() { statAtFn = origStatAt })
 	const syntheticDevMajor = 9999
-	lxshared.StatAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 		if err := origStatAt(dirfd, name, follow, out); err != nil {
 			return err
 		}
@@ -799,9 +894,9 @@ func TestWalker_OneFS_NonDirCrossDeviceRetained(t *testing.T) {
 	}
 
 	// Seam: pretend "file-bind" lives on a different device.
-	origStatAt := lxshared.StatAtFn
-	t.Cleanup(func() { lxshared.StatAtFn = origStatAt })
-	lxshared.StatAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+	origStatAt := statAtFn
+	t.Cleanup(func() { statAtFn = origStatAt })
+	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 		if err := origStatAt(dirfd, name, follow, out); err != nil {
 			return err
 		}
@@ -846,9 +941,9 @@ func TestWalker_L_OneFSRecheckOnResolvedTarget(t *testing.T) {
 	// Seam: rewrite ONLY the follow-statx result for "link-to-target"
 	// to make the target appear cross-device. The no-follow stat
 	// (which sees the symlink's own dev) returns unmodified.
-	origStatAt := lxshared.StatAtFn
-	t.Cleanup(func() { lxshared.StatAtFn = origStatAt })
-	lxshared.StatAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+	origStatAt := statAtFn
+	t.Cleanup(func() { statAtFn = origStatAt })
+	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 		if err := origStatAt(dirfd, name, follow, out); err != nil {
 			return err
 		}

@@ -95,10 +95,10 @@ func ValidateStatxMask(out *unix.Statx_t) error {
 	return nil
 }
 
-// StatAtFn is the function the walkers actually call. Production uses
-// StatAt; tests can override (see linux/walker_edge_test.go's
-// ENOENT-race injection).
-var StatAtFn = StatAt
+// (Test seams are NOT exposed here. Each walker package owns its own
+// statAtFn variable bound to lxshared.StatAt, so test injections in
+// one walker can't leak into the other. See linux/seams.go for the
+// linux walker's seams.)
 
 // StatxFileInfo wraps a unix.Statx_t in a minimal fs.FileInfo so we
 // can pass it into ClassifyKind / entryBytes without duplicating the

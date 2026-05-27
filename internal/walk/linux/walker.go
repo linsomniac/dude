@@ -184,7 +184,7 @@ streamLoop:
 		if walkCtx.Err() != nil {
 			return // cancellation: stop the loop without emitting
 		}
-		n, gerr := lxshared.ReadDirentsFn(walkCtx, dirfd, getdentsBuf)
+		n, gerr := readDirentsFn(walkCtx, dirfd, getdentsBuf)
 		if n > 0 {
 			cancelled := false
 			// Phase 5 M1: ParseDirents now returns (records,
@@ -267,7 +267,7 @@ func (w *Walker) processDirent(walkCtx context.Context, opts model.WalkOptions, 
 
 	// Step 3: statx the entry (no-follow by default; under -L the
 	// symlink branch below does a second follow-call).
-	if err := lxshared.StatAtFn(dirfd, name, false, sxBuf); err != nil {
+	if err := statAtFn(dirfd, name, false, sxBuf); err != nil {
 		w.classifyMetadataErr(filepath.Join(job.Path, name), err, runningErrs)
 		return false
 	}
@@ -294,7 +294,7 @@ func (w *Walker) processDirent(walkCtx context.Context, opts model.WalkOptions, 
 	if opts.FollowSymlinks && kind == model.KindSymlink {
 		// Second statx, this time following the symlink. Reuses the
 		// same sxBuf — the no-follow result is no longer needed.
-		if err := lxshared.StatAtFn(dirfd, name, true, sxBuf); err != nil {
+		if err := statAtFn(dirfd, name, true, sxBuf); err != nil {
 			childPath := filepath.Join(job.Path, name)
 			switch {
 			case lxshared.IsPermDenied(err):
@@ -444,17 +444,21 @@ func (w *Walker) handleOpenErr(walkCtx context.Context, c *coord.Coordinator, si
 
 // handleReaddirErr handles step-5 readdir errors: step-5b (EACCES),
 // step-5c (ENOENT / other I/O), and Phase 4's malformed-dirent error
-// path (default branch -> Other++).
+// path (default branch -> Other++). Verbatim port from stdlib's
+// handleReaddirErr (PHASE_4.md § 4.5 intentional duplication).
+//
+// AIDEV-NOTE: root-fatal is unconditional once classification has run —
+// ANY readdir error on the root operand (EACCES, ENOENT, EIO, malformed
+// dirent) becomes a root error and aborts the WalkRoot. A previous
+// rewrite gated SetRootError behind IsPermDenied; that allowed root
+// ENOENT/EIO to return a "success" batch with partial data, regressing
+// the SPEC § 3.5 contract.
 func (w *Walker) handleReaddirErr(walkCtx context.Context, c *coord.Coordinator, sink chan<- model.ReducerInput, opts model.WalkOptions, job model.DirJob, isRoot bool, readErr error, working []model.Entry, pending []model.DirJob, runningErrs model.ErrCounts) {
-	if isRoot && lxshared.IsPermDenied(readErr) {
-		// Root readdir EACCES: SPEC § 3.5 / § 6.3 — root-fatal.
-		c.SetRootError(fmt.Errorf("readdir %q: %w", job.Path, readErr))
-		return
-	}
-
+	var unreadable bool
 	switch {
 	case lxshared.IsPermDenied(readErr):
 		runningErrs.PermDenied++
+		unreadable = true
 		if w.perm != nil {
 			w.perm(job.Path)
 		}
@@ -470,6 +474,11 @@ func (w *Walker) handleReaddirErr(walkCtx context.Context, c *coord.Coordinator,
 		}
 	}
 
+	if isRoot {
+		c.SetRootError(fmt.Errorf("readdir %q: %w", job.Path, readErr))
+		return
+	}
+
 	batch := model.DirBatch{
 		DirPath:       job.Path,
 		DirDev:        job.Dev,
@@ -481,7 +490,7 @@ func (w *Walker) handleReaddirErr(walkCtx context.Context, c *coord.Coordinator,
 		SubdirCount:   len(pending),
 		Continued:     false,
 		Errs:          runningErrs,
-		ErrUnreadable: false,
+		ErrUnreadable: unreadable,
 	}
 	if !w.sendBatch(walkCtx, sink, batch) {
 		return
