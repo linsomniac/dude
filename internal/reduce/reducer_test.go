@@ -621,3 +621,36 @@ func TestReducerSpecialRootEntryApparent(t *testing.T) {
 		t.Errorf("apparent fifo Bytes = %d; want 0", res.Roots[0].Node.Bytes)
 	}
 }
+
+// TestDirNodeDepthPopulated verifies the reducer wires DirBatch.Depth
+// into DirNode.Depth at Phase A creation time (PHASE_3.md § 4.2.3 model
+// addition; needed by --tree rendering and the shallow histogram gate).
+func TestDirNodeDepthPopulated(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 1},
+		model.DirBatch{DirPath: "/r/a", DirDev: 1, DirIno: 101, RootIdx: 0, Depth: 1, Continued: false, SubdirCount: 1},
+		model.DirBatch{DirPath: "/r/a/b", DirDev: 1, DirIno: 102, RootIdx: 0, Depth: 2, Continued: false},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 5}, roots, batches)
+	root := res.Roots[0].Node
+	if root.Depth != 0 {
+		t.Errorf("root.Depth = %d; want 0", root.Depth)
+	}
+	if len(root.Children) != 1 {
+		t.Fatalf("root.Children len = %d; want 1", len(root.Children))
+	}
+	a := root.Children[0]
+	if a.Depth != 1 {
+		t.Errorf("/r/a Depth = %d; want 1", a.Depth)
+	}
+	if len(a.Children) != 1 {
+		t.Fatalf("/r/a.Children len = %d; want 1", len(a.Children))
+	}
+	b := a.Children[0]
+	if b.Depth != 2 {
+		t.Errorf("/r/a/b Depth = %d; want 2", b.Depth)
+	}
+}

@@ -46,6 +46,8 @@ type runOpts struct {
 	quiet          bool
 	progress       string
 	bars           bool
+	tree           bool
+	depth          int
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -106,7 +108,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 		Short: "Fast parallel disk usage",
 		Long:  "dude is a multithreaded du-like tool. See SPEC.md for the design.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDude(args, out)
+			return runDude(cmd, args, out)
 		},
 		SilenceUsage: true,
 		// Silence cobra's default error rendering — runDude prints errors
@@ -138,6 +140,8 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVarP(&rootOpts.quiet, "quiet", "q", false, "Suppress progress UI")
 	rootCmd.Flags().StringVar(&rootOpts.progress, "progress", "auto", "Progress mode: auto|always|never")
 	rootCmd.Flags().BoolVar(&rootOpts.bars, "bars", false, "Inline size bars")
+	rootCmd.Flags().BoolVar(&rootOpts.tree, "tree", false, "Tree output (indented hierarchy)")
+	rootCmd.Flags().IntVar(&rootOpts.depth, "depth", 3, "Max depth for tree output (default 3)")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -151,13 +155,24 @@ func buildRootCmd(out outputs) *cobra.Command {
 //   - 1 root failure / invalid args
 //   - 2 SIGINT / ctx.Canceled
 //   - 3 non-EPIPE write error from the renderer
-func runDude(args []string, out outputs) error {
+func runDude(cmd *cobra.Command, args []string, out outputs) error {
 	// Step 1: defaults + validation.
 	if rootOpts.workers < 1 {
 		return &exitCodeError{code: 1, err: fmt.Errorf("--workers must be >= 1; got %d", rootOpts.workers)}
 	}
 	sortOpts, err := render.ParseSortOpts(rootOpts.sortKey, rootOpts.reverse)
 	if err != nil {
+		_, _ = fmt.Fprintln(out.stderr, err.Error())
+		return &exitCodeError{code: 1, err: err}
+	}
+	// PHASE_3.md § 4.8 step 1: --depth validation.
+	if rootOpts.depth < 0 {
+		err := fmt.Errorf("--depth must be >= 0; got %d", rootOpts.depth)
+		_, _ = fmt.Fprintln(out.stderr, err.Error())
+		return &exitCodeError{code: 1, err: err}
+	}
+	if cmd.Flags().Changed("depth") && !rootOpts.tree {
+		err := fmt.Errorf("--depth is only meaningful with --tree")
 		_, _ = fmt.Fprintln(out.stderr, err.Error())
 		return &exitCodeError{code: 1, err: err}
 	}
@@ -257,9 +272,20 @@ func runDude(args []string, out outputs) error {
 	}
 	go func() {
 		defer close(reducerDone)
+		// PHASE_3.md § 4.8 step 4: under --tree, RenderDepth = max(1, opts.depth).
+		// pruneLeaves drops Leaves at depth >= RenderDepth; a leaf attached to
+		// a dir at depth K renders at depth K+1, so for visible depths up to N
+		// we want to keep leaves on dirs at depth ≤ N-1, i.e. RenderDepth = N.
+		renderDepth := 1
+		if rootOpts.tree {
+			renderDepth = rootOpts.depth
+			if renderDepth < 1 {
+				renderDepth = 1
+			}
+		}
 		r := reduce.New(reduce.ReducerOptions{
 			ApparentSize: rootOpts.apparentSize,
-			RenderDepth:  1,
+			RenderDepth:  renderDepth,
 			Shallow:      rootOpts.shallow,
 			CountLinks:   rootOpts.countLinks,
 			Progress:     progHook,
@@ -368,6 +394,17 @@ func renderResult(w io.Writer, result *reduce.Result, operands []string, sortOpt
 		return render.JSON(w, result, operands, render.JSONOpts{
 			TopN: rootOpts.topN,
 			Sort: sortOpts,
+		}, startedAt)
+	}
+	if rootOpts.tree {
+		return render.Tree(w, result, render.TreeOpts{
+			UnitsMode:   chooseUnitsMode(rootOpts.bytesMode, rootOpts.si),
+			TopN:        rootOpts.topN,
+			Sort:        sortOpts,
+			Color:       colorMode,
+			StdoutIsTTY: render.StdoutIsTerminal(),
+			Bars:        rootOpts.bars,
+			Depth:       rootOpts.depth,
 		}, startedAt)
 	}
 	return render.Flat(w, result, render.FlatOpts{

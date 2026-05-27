@@ -693,8 +693,11 @@ func TestE2E_TenXRerunBitIdentity(t *testing.T) {
 		{"--sort=name", "--reverse"},
 		{"--shallow"},
 		// PHASE_3.md § 4.11 step 9: --bars is orthogonal (text only;
-		// JSON output unaffected by bars).
+		// JSON output unaffected by bars). --tree --depth=3 is also
+		// orthogonal under --json (tree is silently ignored in JSON
+		// mode per § 4.8 step 3).
 		{"--bars"},
+		{"--tree", "--depth=3"},
 	}
 	for _, f := range allFixtures() {
 		f := f

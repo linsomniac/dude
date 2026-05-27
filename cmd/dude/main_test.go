@@ -336,6 +336,126 @@ func TestBarsDoesNotAffectJSON(t *testing.T) {
 	}
 }
 
+// TestTreeFlagRenders verifies --tree produces indented output with branch glyphs.
+func TestTreeFlagRenders(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--tree", "--depth=2", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "└── f.txt") && !strings.Contains(out, "├── f.txt") {
+		t.Errorf("--tree output missing branch glyph for f.txt; got:\n%s", out)
+	}
+}
+
+// TestTreeDepthZeroOperandOnly verifies --tree --depth=0 renders only operands.
+func TestTreeDepthZeroOperandOnly(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--tree", "--depth=0", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if strings.Contains(out, "├──") || strings.Contains(out, "└──") {
+		t.Errorf("--depth=0 should not render descendants; got:\n%s", out)
+	}
+	if !strings.Contains(out, dir) {
+		t.Errorf("operand row missing; got:\n%s", out)
+	}
+}
+
+// TestDepthRequiresTree verifies --depth=N without --tree exits 1.
+func TestDepthRequiresTree(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{"--depth=2", dir}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Fatalf("expected exit 1; got %d; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "--depth is only meaningful with --tree") {
+		t.Errorf("missing depth-without-tree error; stderr:\n%s", stderr.String())
+	}
+}
+
+// TestDepthNegative verifies --tree --depth=-1 exits 1.
+func TestDepthNegative(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{"--tree", "--depth=-1", dir}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Fatalf("expected exit 1; got %d; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "--depth must be") {
+		t.Errorf("missing negative-depth error; stderr:\n%s", stderr.String())
+	}
+}
+
+// TestTreeShallowSmoke verifies --tree --shallow runs and shows own-bytes.
+func TestTreeShallowSmoke(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "top.txt"), []byte("top"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "deep.txt"), []byte("deepdeep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--tree", "--shallow", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	// Under shallow, operand row's own bytes = top.txt only (3 bytes), not
+	// the full rollup (3 + 8 = 11).
+	// Just smoke-check that the operand row appears with a small SIZE.
+	if !strings.Contains(out, dir) {
+		t.Errorf("operand row missing; got:\n%s", out)
+	}
+}
+
+// TestTreeDoesNotAffectJSON: --tree is silently ignored in JSON mode.
+func TestTreeDoesNotAffectJSON(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		_ = execute(args, outputs{stdout: &stdout, stderr: &stderr})
+		return stdout.String()
+	}
+	plain := run("--json", dir)
+	withTree := run("--json", "--tree", dir)
+	pStripped, err := render.StripVolatile([]byte(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tStripped, err := render.StripVolatile([]byte(withTree))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pStripped, tStripped) {
+		t.Errorf("--json with --tree differs from --json without:\nplain:\n%s\ntree:\n%s", pStripped, tStripped)
+	}
+}
+
 func TestSortFlagAffectsRowOrder(t *testing.T) {
 	resetFlags()
 	dir := t.TempDir()

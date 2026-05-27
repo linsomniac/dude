@@ -134,6 +134,7 @@ func (r *Reducer) Run(ctx context.Context, sink <-chan model.ReducerInput, roots
 			Path:    rd.Spec.Path,
 			RootIdx: i,
 			Dev:     rd.Spec.Dev,
+			Depth:   0, // operand root
 		}
 		r.rootInfo[i] = &RootInfo{
 			Operand:      rd.Operand,
@@ -223,6 +224,7 @@ func (r *Reducer) handleDirBatch(b model.DirBatch) {
 			node = &model.DirNode{
 				Path:    b.DirPath,
 				RootIdx: b.RootIdx,
+				Depth:   b.Depth,
 			}
 		}
 		r.dirNodes[key] = node

@@ -199,7 +199,12 @@ type LeafResult struct {
 type DirNode struct {
 	Path    string
 	RootIdx int // identity is (RootIdx, Path) — overlapping roots get separate trees
-	Parent  *DirNode
+	// Depth is the distance from the operand root (0 = root, 1 = direct
+	// child, etc.). Populated by the reducer at Phase A creation time
+	// from DirBatch.Depth (Phase 3 addition for --tree rendering and the
+	// shallow histogram leaf-gate; PHASE_3.md § 4.2.3).
+	Depth  int
+	Parent *DirNode
 	// SelfBytes is the directory inode's own blocks (or 0 for file/symlink
 	// roots, or 0 in apparent-size mode).
 	SelfBytes int64
