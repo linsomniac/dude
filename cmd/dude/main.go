@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/jafo/dude/internal/console"
+	"github.com/jafo/dude/internal/histo"
 	"github.com/jafo/dude/internal/model"
 	"github.com/jafo/dude/internal/progress"
 	"github.com/jafo/dude/internal/reduce"
@@ -48,6 +49,7 @@ type runOpts struct {
 	bars           bool
 	tree           bool
 	depth          int
+	histo          []string
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -142,6 +144,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVar(&rootOpts.bars, "bars", false, "Inline size bars")
 	rootCmd.Flags().BoolVar(&rootOpts.tree, "tree", false, "Tree output (indented hierarchy)")
 	rootCmd.Flags().IntVar(&rootOpts.depth, "depth", 3, "Max depth for tree output (default 3)")
+	rootCmd.Flags().StringSliceVar(&rootOpts.histo, "histo", nil, "Append histogram block: size,ext,tree,all (repeatable)")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -173,6 +176,12 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 	}
 	if cmd.Flags().Changed("depth") && !rootOpts.tree {
 		err := fmt.Errorf("--depth is only meaningful with --tree")
+		_, _ = fmt.Fprintln(out.stderr, err.Error())
+		return &exitCodeError{code: 1, err: err}
+	}
+	// PHASE_3.md § 4.8 step 1: --histo validation.
+	histoSet, err := parseHistoSet(rootOpts.histo)
+	if err != nil {
 		_, _ = fmt.Fprintln(out.stderr, err.Error())
 		return &exitCodeError{code: 1, err: err}
 	}
@@ -289,6 +298,7 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 			Shallow:      rootOpts.shallow,
 			CountLinks:   rootOpts.countLinks,
 			Progress:     progHook,
+			Histo:        histoSet,
 		})
 		result, reduceErr = r.Run(ctx, sink, roots)
 	}()
@@ -396,25 +406,74 @@ func renderResult(w io.Writer, result *reduce.Result, operands []string, sortOpt
 			Sort: sortOpts,
 		}, startedAt)
 	}
+	unitsMode := chooseUnitsMode(rootOpts.bytesMode, rootOpts.si)
+	stdoutIsTTY := render.StdoutIsTerminal()
 	if rootOpts.tree {
-		return render.Tree(w, result, render.TreeOpts{
-			UnitsMode:   chooseUnitsMode(rootOpts.bytesMode, rootOpts.si),
+		if err := render.Tree(w, result, render.TreeOpts{
+			UnitsMode:   unitsMode,
 			TopN:        rootOpts.topN,
 			Sort:        sortOpts,
 			Color:       colorMode,
-			StdoutIsTTY: render.StdoutIsTerminal(),
+			StdoutIsTTY: stdoutIsTTY,
 			Bars:        rootOpts.bars,
 			Depth:       rootOpts.depth,
-		}, startedAt)
+		}, startedAt); err != nil {
+			return err
+		}
+	} else {
+		if err := render.Flat(w, result, render.FlatOpts{
+			UnitsMode:   unitsMode,
+			TopN:        rootOpts.topN,
+			Sort:        sortOpts,
+			Color:       colorMode,
+			StdoutIsTTY: stdoutIsTTY,
+			Bars:        rootOpts.bars,
+		}, startedAt); err != nil {
+			return err
+		}
 	}
-	return render.Flat(w, result, render.FlatOpts{
-		UnitsMode:   chooseUnitsMode(rootOpts.bytesMode, rootOpts.si),
-		TopN:        rootOpts.topN,
-		Sort:        sortOpts,
-		Color:       colorMode,
-		StdoutIsTTY: render.StdoutIsTerminal(),
-		Bars:        rootOpts.bars,
-	}, startedAt)
+	// Append histogram blocks below the main output (PHASE_3.md § 4.6 / § 4.8 step 3).
+	if result.Histo != nil {
+		if err := render.Histograms(w, result.Histo, render.HistoOpts{
+			UnitsMode:   unitsMode,
+			Color:       colorMode,
+			StdoutIsTTY: stdoutIsTTY,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parseHistoSet validates --histo flag values and returns the requested
+// histogram set. Returns (nil, nil) when no --histo was given. Accepts
+// any subset of {size, ext, tree, all}; `all` expands; duplicates collapse.
+func parseHistoSet(values []string) (*histo.Set, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	want := make(map[string]bool, 3)
+	for _, v := range values {
+		switch v {
+		case "size", "ext", "tree":
+			want[v] = true
+		case "all":
+			want["size"], want["ext"], want["tree"] = true, true, true
+		default:
+			return nil, fmt.Errorf("invalid --histo=%q (want: size|ext|tree|all)", v)
+		}
+	}
+	set := &histo.Set{}
+	if want["size"] {
+		set.Size = &histo.Size{}
+	}
+	if want["ext"] {
+		set.Ext = &histo.Ext{}
+	}
+	if want["tree"] {
+		set.Tree = &histo.Tree{}
+	}
+	return set, nil
 }
 
 // progressMode is the parsed `--progress=...` value.

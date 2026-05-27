@@ -698,6 +698,9 @@ func TestE2E_TenXRerunBitIdentity(t *testing.T) {
 		// mode per § 4.8 step 3).
 		{"--bars"},
 		{"--tree", "--depth=3"},
+		// PHASE_3.md § 4.11 step 9: --histo=all adds the histograms JSON
+		// field but is fully deterministic across reruns.
+		{"--histo=all"},
 	}
 	for _, f := range allFixtures() {
 		f := f

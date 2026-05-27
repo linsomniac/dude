@@ -7,6 +7,9 @@ import (
 	"io"
 	"time"
 
+	"sort"
+
+	"github.com/jafo/dude/internal/histo"
 	"github.com/jafo/dude/internal/model"
 	"github.com/jafo/dude/internal/reduce"
 )
@@ -49,6 +52,10 @@ func JSON(w io.Writer, result *reduce.Result, operands []string, opts JSONOpts, 
 		section := buildJSONSection(result, info, opts)
 		out.Sections = append(out.Sections, section)
 		out.Entries = append(out.Entries, section.Entries...)
+	}
+
+	if result.Histo != nil {
+		out.Histograms = buildJSONHistograms(result.Histo)
 	}
 
 	enc := json.NewEncoder(w)
@@ -135,14 +142,49 @@ func kindString(k model.EntryKind) string {
 
 // jsonOutput is the schema v1 top-level shape (SPEC § 9.4).
 type jsonOutput struct {
-	Schema      int           `json:"schema"`
-	Roots       []string      `json:"roots"`
-	StartedAt   string        `json:"started_at"`
-	ElapsedMs   int64         `json:"elapsed_ms"`
-	Interrupted bool          `json:"interrupted"`
-	Totals      jsonTotals    `json:"totals"`
-	Sections    []jsonSection `json:"sections"`
-	Entries     []jsonEntry   `json:"entries"`
+	Schema      int             `json:"schema"`
+	Roots       []string        `json:"roots"`
+	StartedAt   string          `json:"started_at"`
+	ElapsedMs   int64           `json:"elapsed_ms"`
+	Interrupted bool            `json:"interrupted"`
+	Totals      jsonTotals      `json:"totals"`
+	Sections    []jsonSection   `json:"sections"`
+	Entries     []jsonEntry     `json:"entries"`
+	Histograms  *jsonHistograms `json:"histograms,omitempty"`
+}
+
+// jsonHistograms mirrors the optional `histograms` block (PHASE_3.md
+// § 4.7). Absent when no --histo was enabled (top-level field omitted
+// via omitempty).
+type jsonHistograms struct {
+	Size *jsonHistoSize `json:"size,omitempty"`
+	Ext  *jsonHistoExt  `json:"ext,omitempty"`
+	Tree *jsonHistoTree `json:"tree,omitempty"`
+}
+
+type jsonHistoSize struct {
+	Buckets []jsonHistoSizeBucket `json:"buckets"`
+}
+
+type jsonHistoSizeBucket struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
+	Bytes int64  `json:"bytes"`
+}
+
+type jsonHistoExt struct {
+	Stats []jsonHistoExtStat `json:"stats"`
+}
+
+type jsonHistoExtStat struct {
+	Ext   string `json:"ext"`
+	Count int64  `json:"count"`
+	Bytes int64  `json:"bytes"`
+}
+
+type jsonHistoTree struct {
+	Depth  []int64          `json:"depth"`
+	Fanout map[string]int64 `json:"fanout"`
 }
 
 type jsonTotals struct {
@@ -170,6 +212,66 @@ type jsonEntry struct {
 	Bytes    int64  `json:"bytes"`
 	Files    int64  `json:"files"`
 	OwnBytes int64  `json:"own_bytes"`
+}
+
+// buildJSONHistograms converts a non-nil *histo.Set into the JSON
+// histograms shape (PHASE_3.md § 4.7). Fields are non-nil iff the
+// corresponding accumulator was enabled. JSON bucket names use ASCII
+// (the text renderer uses en-dash + ≥; intentional divergence for
+// machine-consumer portability).
+func buildJSONHistograms(set *histo.Set) *jsonHistograms {
+	if set == nil {
+		return nil
+	}
+	out := &jsonHistograms{}
+	if set.Size != nil {
+		buckets := make([]jsonHistoSizeBucket, 0, int(histo.NumSizeBuckets))
+		for i := 0; i < int(histo.NumSizeBuckets); i++ {
+			buckets = append(buckets, jsonHistoSizeBucket{
+				Name:  histo.SizeBucketNames[i].JSON,
+				Count: set.Size.Counts[i],
+				Bytes: set.Size.Bytes[i],
+			})
+		}
+		out.Size = &jsonHistoSize{Buckets: buckets}
+	}
+	if set.Ext != nil {
+		stats := make([]jsonHistoExtStat, 0, len(set.Ext.Stats))
+		for _, s := range set.Ext.Stats {
+			stats = append(stats, jsonHistoExtStat{
+				Ext: s.Ext, Count: s.Count, Bytes: s.Bytes,
+			})
+		}
+		// Sort by Bytes desc, then Ext asc — matches the renderer.
+		sort.SliceStable(stats, func(i, j int) bool {
+			if stats[i].Bytes != stats[j].Bytes {
+				return stats[i].Bytes > stats[j].Bytes
+			}
+			return stats[i].Ext < stats[j].Ext
+		})
+		out.Ext = &jsonHistoExt{Stats: stats}
+	}
+	if set.Tree != nil {
+		// Depth: trim trailing zeros so the array length = highest-
+		// occupied depth + 1 (PHASE_3.md § 4.7).
+		topDepth := -1
+		for i := len(set.Tree.DepthCounts) - 1; i >= 0; i-- {
+			if set.Tree.DepthCounts[i] != 0 {
+				topDepth = i
+				break
+			}
+		}
+		depths := make([]int64, 0, topDepth+1)
+		for i := 0; i <= topDepth; i++ {
+			depths = append(depths, set.Tree.DepthCounts[i])
+		}
+		fanout := make(map[string]int64, int(histo.NumFanoutBuckets))
+		for b := 0; b < int(histo.NumFanoutBuckets); b++ {
+			fanout[histo.FanoutBucketNames[b].JSON] = set.Tree.FanoutBuckets[b]
+		}
+		out.Tree = &jsonHistoTree{Depth: depths, Fanout: fanout}
+	}
+	return out
 }
 
 // StripVolatile parses a Phase 1 JSON document, deletes started_at and

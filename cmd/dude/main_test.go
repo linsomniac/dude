@@ -430,6 +430,157 @@ func TestTreeShallowSmoke(t *testing.T) {
 	}
 }
 
+// TestHistoFlagAppendsBlock verifies --histo=size emits a histogram
+// block below the flat output.
+func TestHistoFlagAppendsBlock(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.log"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--histo=size", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "File size distribution") {
+		t.Errorf("--histo=size missing size block; got:\n%s", out)
+	}
+	// Other blocks should not appear when only size is requested.
+	if strings.Contains(out, "Top extensions") || strings.Contains(out, "Tree shape") {
+		t.Errorf("unexpected non-size block; got:\n%s", out)
+	}
+}
+
+// TestHistoAllExpands verifies --histo=all enables all three blocks.
+func TestHistoAllExpands(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.log"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--histo=all", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"File size distribution", "Top extensions", "Tree shape"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("--histo=all missing %q block; got:\n%s", want, out)
+		}
+	}
+}
+
+// TestHistoInvalidValue verifies an unknown --histo value exits 1.
+func TestHistoInvalidValue(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{"--histo=foo", dir}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Fatalf("expected exit 1; got %d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "invalid --histo") {
+		t.Errorf("missing invalid-histo error; stderr:\n%s", stderr.String())
+	}
+}
+
+// TestHistoJSONFieldPresent verifies --histo populates the JSON
+// histograms object with expected keys.
+func TestHistoJSONFieldPresent(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.log"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--histo=all", "--json", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatalf("parse JSON: %v", err)
+	}
+	h, ok := doc["histograms"].(map[string]any)
+	if !ok {
+		t.Fatalf("histograms field missing or wrong type; got: %T", doc["histograms"])
+	}
+	for _, key := range []string{"size", "ext", "tree"} {
+		if _, ok := h[key]; !ok {
+			t.Errorf("histograms.%s missing", key)
+		}
+	}
+}
+
+// TestHistoJSONFieldAbsentWhenUnused: no --histo means no histograms key.
+func TestHistoJSONFieldAbsentWhenUnused(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.log"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--json", "--apparent-size", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatalf("parse JSON: %v", err)
+	}
+	if _, has := doc["histograms"]; has {
+		t.Errorf("histograms field should be absent when --histo not set; doc=%v", doc)
+	}
+}
+
+// TestHistoSizeCountConservation: Σ histo.size.count == totals.files
+// across all four (-l × --shallow) combinations.
+func TestHistoSizeCountConservation(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "top.txt"), []byte("top"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "deep.txt"), []byte("deep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	combos := [][]string{
+		{},
+		{"-l"},
+		{"--shallow"},
+		{"-l", "--shallow"},
+	}
+	for _, combo := range combos {
+		args := append([]string{"--histo=size", "--json", "--apparent-size"}, combo...)
+		args = append(args, dir)
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		if code := execute(args, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+			t.Fatalf("combo=%v exit=%d stderr=%s", combo, code, stderr.String())
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+			t.Fatalf("combo=%v parse: %v", combo, err)
+		}
+		totals := doc["totals"].(map[string]any)
+		totalFiles := int64(totals["files"].(float64))
+		h := doc["histograms"].(map[string]any)
+		size := h["size"].(map[string]any)
+		bucketsAny := size["buckets"].([]any)
+		var sum int64
+		for _, b := range bucketsAny {
+			bb := b.(map[string]any)
+			sum += int64(bb["count"].(float64))
+		}
+		if sum != totalFiles {
+			t.Errorf("combo=%v count-conservation broken: Σ size.count=%d vs totals.files=%d", combo, sum, totalFiles)
+		}
+	}
+}
+
 // TestTreeFullOutputGolden: build a known fixture, run --tree, and
 // compare the full output (after stripElapsed) against a deterministic
 // expected string. This is the subprocess-level golden test required by

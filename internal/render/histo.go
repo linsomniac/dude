@@ -1,0 +1,191 @@
+package render
+
+import (
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	"github.com/jafo/dude/internal/histo"
+	"github.com/jafo/dude/internal/units"
+)
+
+// HistoOpts tunes histogram block rendering (PHASE_3.md § 4.6).
+type HistoOpts struct {
+	UnitsMode   units.Mode
+	Color       ColorMode
+	StdoutIsTTY bool
+}
+
+// extRenderCap is the renderer's top-N truncation for the ext histogram
+// block. JSON output emits all extensions; the text block shows only the
+// top N by Bytes desc (Phase 3 design choice).
+const extRenderCap = 20
+
+// Histograms writes each enabled histogram as a block to w, in stable
+// order: size, ext, tree. A nil-or-empty set is a no-op. Returns early on
+// first I/O error.
+func Histograms(w io.Writer, set *histo.Set, opts HistoOpts) error {
+	if set == nil {
+		return nil
+	}
+	if set.Size != nil {
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
+		}
+		if err := renderSize(w, set.Size, opts); err != nil {
+			return err
+		}
+	}
+	if set.Ext != nil {
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
+		}
+		if err := renderExt(w, set.Ext, opts); err != nil {
+			return err
+		}
+	}
+	if set.Tree != nil {
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
+		}
+		if err := renderTreeHisto(w, set.Tree, opts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// renderSize emits the size-bucket block (SPEC § 9.3 layout).
+//
+// AIDEV-NOTE: bar column width is 20 glyphs (per-bucket, scaled to the
+// bucket with the largest Counts value). Bars use the same glyph set as
+// --bars but are always present in histogram blocks.
+func renderSize(w io.Writer, h *histo.Size, opts HistoOpts) error {
+	var totalFiles, totalBytes int64
+	for i := 0; i < int(histo.NumSizeBuckets); i++ {
+		totalFiles += h.Counts[i]
+		totalBytes += h.Bytes[i]
+	}
+	if _, err := fmt.Fprintf(w, "File size distribution (%d files, %s):\n",
+		totalFiles, units.FormatMode(opts.UnitsMode, totalBytes, 0)); err != nil {
+		return err
+	}
+	// Bar column scaled to largest Counts value.
+	var maxCount int64
+	for i := 0; i < int(histo.NumSizeBuckets); i++ {
+		if h.Counts[i] > maxCount {
+			maxCount = h.Counts[i]
+		}
+	}
+	const barW = 20
+	for i := 0; i < int(histo.NumSizeBuckets); i++ {
+		name := histo.SizeBucketNames[i].Text
+		count := h.Counts[i]
+		bytesStr := units.FormatMode(opts.UnitsMode, h.Bytes[i], 0)
+		bar := histoBar(count, maxCount, barW)
+		if _, err := fmt.Fprintf(w, "  %-13s %10d  %s  %s\n", name, count, bar, bytesStr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// renderExt emits the per-extension block, top-N by Bytes desc.
+func renderExt(w io.Writer, h *histo.Ext, opts HistoOpts) error {
+	stats := make([]*histo.ExtStat, 0, len(h.Stats))
+	var totalBytes int64
+	var totalFiles int64
+	for _, s := range h.Stats {
+		stats = append(stats, s)
+		totalBytes += s.Bytes
+		totalFiles += s.Count
+	}
+	sort.SliceStable(stats, func(i, j int) bool {
+		if stats[i].Bytes != stats[j].Bytes {
+			return stats[i].Bytes > stats[j].Bytes
+		}
+		return stats[i].Ext < stats[j].Ext
+	})
+
+	header := "Top extensions:"
+	if len(stats) > extRenderCap {
+		header = fmt.Sprintf("Top extensions (showing %d of %d):", extRenderCap, len(stats))
+	}
+	if _, err := fmt.Fprintln(w, header); err != nil {
+		return err
+	}
+	limit := len(stats)
+	if limit > extRenderCap {
+		limit = extRenderCap
+	}
+	for i := 0; i < limit; i++ {
+		s := stats[i]
+		name := "." + s.Ext
+		if s.Ext == "" {
+			name = "(none)"
+		}
+		pct := 0.0
+		if totalBytes > 0 {
+			pct = float64(s.Bytes) / float64(totalBytes) * 100
+		}
+		bytesStr := units.FormatMode(opts.UnitsMode, s.Bytes, 0)
+		if _, err := fmt.Fprintf(w, "  %-14s %5.1f%%  %10s  %d files\n", name, pct, bytesStr, s.Count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// renderTreeHisto emits the depth + fanout block. Both columns are
+// rendered uncolored regardless of --color (SPEC § 9.3; SIZE-column-only
+// color rule from Phase 2).
+//
+// AIDEV-NOTE: 4-bucket fanout split is the Phase 3 contract. Trouble-spot
+// annotation fires on ≥100 row when its count is positive.
+func renderTreeHisto(w io.Writer, h *histo.Tree, opts HistoOpts) error {
+	_ = opts
+	if _, err := fmt.Fprintln(w, "Tree shape:"); err != nil {
+		return err
+	}
+	// Print every depth that has nonzero count, ascending.
+	for d := 0; d < len(h.DepthCounts); d++ {
+		if h.DepthCounts[d] == 0 {
+			continue
+		}
+		if _, err := fmt.Fprintf(w, "  depth %2d  %6d dirs\n", d, h.DepthCounts[d]); err != nil {
+			return err
+		}
+	}
+	// Print each fanout bucket in canonical order, skipping zero-count.
+	for b := 0; b < int(histo.NumFanoutBuckets); b++ {
+		if h.FanoutBuckets[b] == 0 {
+			continue
+		}
+		annotation := ""
+		if histo.FanoutBucket(b) == histo.Fanout100Plus {
+			annotation = "   ← potential trouble spots"
+		}
+		name := histo.FanoutBucketNames[b].Text
+		if _, err := fmt.Fprintf(w, "  fanout %-6s  %6d dirs%s\n", name, h.FanoutBuckets[b], annotation); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// histoBar returns a `barW`-glyph bar scaled n / scaleMax. Same floor
+// rule as render.Bar but parameterized on width.
+func histoBar(n, scaleMax int64, barW int) string {
+	if scaleMax <= 0 || n <= 0 {
+		return strings.Repeat(lightCell, barW)
+	}
+	if n > scaleMax {
+		n = scaleMax
+	}
+	full := int((n * int64(barW)) / scaleMax)
+	if full > barW {
+		full = barW
+	}
+	return strings.Repeat(fullCell, full) + strings.Repeat(lightCell, barW-full)
+}
