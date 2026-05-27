@@ -57,11 +57,15 @@ func execute(args []string, out outputs) int {
 	rootCmd := buildRootCmd(out)
 	rootCmd.SetArgs(args)
 	if err := rootCmd.Execute(); err != nil {
-		// cobra error (e.g. unknown flag) — exit 1.
 		var ec *exitCodeError
 		if errors.As(err, &ec) {
+			// runDude already wrote its own message — exit with its code.
 			return ec.code
 		}
+		// cobra-detected error (unknown flag, missing arg etc.) — print
+		// it to stderr ourselves since SilenceErrors suppresses cobra's
+		// default rendering. Exit 1 per SPEC § 3.5 invalid-args clause.
+		_, _ = fmt.Fprintln(out.stderr, "Error:", err.Error())
 		return 1
 	}
 	return 0
@@ -90,8 +94,11 @@ func buildRootCmd(out outputs) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDude(args, out)
 		},
-		SilenceUsage:  true,
-		SilenceErrors: false,
+		SilenceUsage: true,
+		// Silence cobra's default error rendering — runDude prints errors
+		// to stderr via fmt.Fprintln already; without this we'd see the
+		// message twice ("err\nError: err\n").
+		SilenceErrors: true,
 	}
 	rootCmd.Version = version.Version
 	rootCmd.SetVersionTemplate("dude {{.Version}}\n")
