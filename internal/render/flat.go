@@ -1,0 +1,155 @@
+package render
+
+import (
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/jafo/dude/internal/model"
+	"github.com/jafo/dude/internal/reduce"
+	"github.com/jafo/dude/internal/units"
+)
+
+// FlatOpts tunes flat-output rendering.
+type FlatOpts struct {
+	// ApparentSize is informational here (the reducer has already applied
+	// the mode); kept so renderers can stamp the output if they want.
+	ApparentSize bool
+	// BytesMode prints raw int64 byte counts instead of IEC.
+	BytesMode bool
+	// TopN truncates each section's row list to the top N rows; 0 = no
+	// truncation. Truncation does NOT change the section's or run-wide
+	// totals (PHASE_1.md § 6 DoD).
+	TopN int
+	// Sort is the per-section comparator. Phase 1 hardcodes KeySize desc.
+	Sort SortOpts
+}
+
+// Flat writes the canonical flat-mode output to w (SPEC § 9.1).
+//
+// Layout:
+//
+//   - Single-operand directory run: no section header; the section's
+//     direct children (sorted, --top N applied) form the only block.
+//   - Multi-operand run: each operand has a header line `<operand>:`
+//     above its block, separated by a blank line. Non-directory roots
+//     render as a single row using the leaf (no header).
+//   - Operand whose root inode was attributed elsewhere appends a
+//     trailing "(root inode attributed to operand: <other>)" line.
+//
+// Footer: totals + elapsed; `(interrupted)` appended if cancelled.
+//
+// startedAt is captured by the CLI just before the first walk so the
+// reducer can stay timing-agnostic (PHASE_1.md § 4.8).
+func Flat(w io.Writer, result *reduce.Result, opts FlatOpts, startedAt time.Time) error {
+	multi := len(result.Roots) > 1
+	for i, info := range result.Roots {
+		if err := renderSection(w, result, info, opts, multi); err != nil {
+			return err
+		}
+		if multi && i+1 < len(result.Roots) {
+			if _, err := fmt.Fprintln(w); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	if err := renderFooter(w, result, opts, startedAt); err != nil {
+		return err
+	}
+	return nil
+}
+
+func renderSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo, opts FlatOpts, multi bool) error {
+	switch info.Spec.Kind {
+	case model.KindDir:
+		return renderDirSection(w, result, info, opts, multi)
+	default:
+		return renderLeafRootSection(w, info, opts, multi)
+	}
+}
+
+func renderDirSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo, opts FlatOpts, multi bool) error {
+	if multi {
+		if _, err := fmt.Fprintf(w, "%s:\n", info.Operand); err != nil {
+			return err
+		}
+	}
+	rows := DirectChildren(info.Node)
+	SortRows(rows, opts.Sort)
+	if opts.TopN > 0 && len(rows) > opts.TopN {
+		rows = rows[:opts.TopN]
+	}
+	for _, r := range rows {
+		if err := renderRow(w, r, opts); err != nil {
+			return err
+		}
+	}
+	if info.AttributedTo >= 0 && info.AttributedTo < len(result.Roots) {
+		winner := result.Roots[info.AttributedTo].Operand
+		if _, err := fmt.Fprintf(w, "  (root inode attributed to operand: %s)\n", winner); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func renderLeafRootSection(w io.Writer, info *reduce.RootInfo, opts FlatOpts, multi bool) error {
+	_ = multi
+	// Non-directory root: render either the single leaf (normal case) or
+	// a "(not walked — interrupted)" placeholder row.
+	if len(info.Node.Leaves) == 0 {
+		// Cancelled before dispatch.
+		size := formatBytes(0, opts)
+		_, err := fmt.Fprintf(w, "%s  %s  (not walked — interrupted)\n", size, info.Spec.Path)
+		return err
+	}
+	leaf := info.Node.Leaves[0]
+	size := formatBytes(leaf.Bytes, opts)
+	_, err := fmt.Fprintf(w, "%s  %s\n", size, leaf.FullPath)
+	return err
+}
+
+func renderRow(w io.Writer, r Row, opts FlatOpts) error {
+	switch x := r.(type) {
+	case *model.DirNode:
+		_, err := fmt.Fprintf(w, "%s  %s\n", formatBytes(x.Bytes, opts), x.Path)
+		return err
+	case *model.LeafResult:
+		_, err := fmt.Fprintf(w, "%s  %s\n", formatBytes(x.Bytes, opts), x.FullPath)
+		return err
+	default:
+		return fmt.Errorf("render: unknown row type %T", r)
+	}
+}
+
+func formatBytes(n int64, opts FlatOpts) string {
+	if opts.BytesMode {
+		return units.Bytes(n, 0)
+	}
+	return units.Format(n, 0)
+}
+
+func renderFooter(w io.Writer, result *reduce.Result, opts FlatOpts, startedAt time.Time) error {
+	elapsedSec := time.Since(startedAt).Seconds()
+	footer := fmt.Sprintf("%s total · %d files · %d dirs",
+		formatBytes(result.Totals.Bytes, opts),
+		result.Totals.Files, result.Totals.Dirs)
+	if result.Totals.PermDenied > 0 {
+		footer += fmt.Sprintf(" · %d unreadable", result.Totals.PermDenied)
+	}
+	if result.Totals.NotFound > 0 {
+		footer += fmt.Sprintf(" · %d disappeared", result.Totals.NotFound)
+	}
+	if result.Totals.OtherErrors > 0 {
+		footer += fmt.Sprintf(" · %d other errors", result.Totals.OtherErrors)
+	}
+	footer += fmt.Sprintf(" · %.2fs", elapsedSec)
+	if result.Interrupted {
+		footer += " · (interrupted)"
+	}
+	_, err := fmt.Fprintln(w, footer)
+	return err
+}
