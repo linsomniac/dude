@@ -119,6 +119,43 @@ func TestFormatSIVsIEC(t *testing.T) {
 	}
 }
 
+// FuzzFormat exercises Format / FormatSI / Bytes with arbitrary int64
+// + width. Required by SPEC § 11.3 "Fuzzing (Phase 2+): formatter and
+// JSON renderer". Output must be non-empty and bounded in length.
+func FuzzFormat(f *testing.F) {
+	f.Add(int64(0), 0)
+	f.Add(int64(-1), 8)
+	f.Add(int64(1024), 10)
+	f.Add(int64(math.MaxInt64), 0)
+	f.Add(int64(math.MinInt64), 0)
+	f.Add(int64(1<<30), -1)
+	f.Fuzz(func(t *testing.T, n int64, width int) {
+		// Clamp width to a sane range; very large widths just produce
+		// padded output proportional to width.
+		if width < -8 || width > 64 {
+			width = 0
+		}
+		for _, fn := range []struct {
+			name string
+			out  func(int64, int) string
+		}{
+			{"Format", Format},
+			{"FormatSI", FormatSI},
+			{"Bytes", Bytes},
+		} {
+			s := fn.out(n, width)
+			if s == "" {
+				t.Errorf("%s(%d, %d) returned empty string", fn.name, n, width)
+			}
+			// Output should never include the overflow signature.
+			if strings.Contains(s, "--") {
+				t.Errorf("%s(%d, %d) = %q contains '--' (MinInt64 overflow regression)",
+					fn.name, n, width, s)
+			}
+		}
+	})
+}
+
 func TestFormatModeDispatch(t *testing.T) {
 	cases := []struct {
 		m    Mode

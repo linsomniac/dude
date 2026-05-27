@@ -2,6 +2,126 @@
 
 ## [Unreleased]
 
+### Phase 2 — Ergonomics & du-flag parity (in progress)
+
+#### CLI surface
+
+- `-l`, `--count-links`: every hardlink sighting counts full bytes
+  (matches `du -l`). Reducer Phase B.1/B.2 short-circuit was shipped
+  in Phase 1; M6 wired the flag.
+- `-L`, `--dereference`: symlinks become transparent. Leaf targets'
+  `(dev, ino)` enter the leaf dedup map; dir targets are walked as
+  new `DirJob`s with cycle protection (`Ancestors ∪ {current}`) and
+  a post-resolution `-x` recheck. Broken in-tree symlinks emit
+  `cannot access X: No such file or directory` on stderr
+  unconditionally (`du -L` parity) and bump `Other`; broken `-L`
+  root symlinks exit 1. Cycle skips are silent (verbose-only log via
+  the dedicated `SetCycleReporter` channel; no error-counter bump).
+- `-x`, `--one-file-system`: directory entries with `st_dev !=
+  rootDev` are silently dropped (per-root; threaded through
+  `WalkRoot` so multi-operand walks compare independently).
+  Non-directory cross-fs entries are still accounted.
+- `--exclude PATTERN`: repeatable. `doublestar/v4` for `**` support.
+  Patterns match basename AND root-relative path (more permissive
+  than `du --exclude`'s basename-only — documented deviation).
+  Operand itself is never excluded (matches `du` semantics).
+- `--shallow`: reducer skips Phase C rollup, then copies
+  `OwnBytes`→`Bytes`/`OwnFiles`→`Files` per node so the renderer
+  stays branch-free. Totals = Σ root.OwnBytes / Σ root.OwnFiles.
+- `--si`: 1000-based prefixes (`kB`/`MB`/`GB`/…). JSON output is
+  unaffected (schema v1 always emits raw int64). Display-only flag.
+- `--sort=size|name|count`, `-r`/`--reverse`: deterministic
+  comparator with primary key + (path, RootIdx) tiebreak. Reverse
+  flips primary only.
+- `--color=auto|always|never`: SIZE column cyan when nonzero
+  (default-color for zero rows). `auto` follows stdout-isTTY via
+  stdlib `os.ModeCharDevice` (no isatty dep). `always` deliberately
+  forces ANSI even into a pipe (matches `ls --color=always`; explicit
+  deviation from SPEC § 13). The SIZE header is also colored so
+  `--color=always | head -1` shows ANSI on the first line. JSON
+  output is never colored.
+- `-q`/`--quiet`, `--progress=auto|always|never`: progress UI control.
+  Suppression precedence: `--quiet` and `--verbose` always win,
+  `--progress=never` next, `--progress=auto` follows stderr-isTTY,
+  `--progress=always` forces emission even into a non-TTY (sets
+  `Writer.forceProgress`).
+
+#### Progress UI
+
+- `internal/progress` package: per-entry atomics (files, bytes) +
+  per-batch error trio (PermDenied/NotFound/Other) + per-dir count +
+  current-walking path. 100 ms ticker re-renders via
+  `ConsoleWriter.SetProgress`; an initial render fires immediately so
+  sub-100 ms walks still emit at least one line under
+  `--progress=always`.
+- Reducer's Phase A hooks `AddEntry` (every entry incl.
+  `RootEntry`-as-leaf), `AddErrs` (on non-zero `batch.Errs`), and
+  `AddDir` (on `Continued:false` batches).
+- `ConsoleWriter` redraw protocol: every `Errf`/`ReportPerm`/
+  `ReportVerbose` clears the progress line first, writes the message,
+  then restores the line — no torn overlap.
+- Explicit `progress.Stop()` is called AFTER the reducer returns and
+  BEFORE the renderer writes (the deferred Stop is panic-insurance
+  only). `Stop()` is concurrency-safe (`sync.Once` + atomic `started`
+  guard).
+- **Deviation from PHASE_2.md § 4.5/§ 14**: `schollz/progressbar/v3`
+  was not adopted — the hand-rolled `\r\x1b[2K<line>` redraw via
+  `ConsoleWriter` is simpler, deterministic, and matches dude's
+  single-line scanning UX without dragging in a library whose
+  multi-bar/ETA features we don't need.
+
+#### Reducer
+
+- `ReducerOptions.Shallow` final pass `copyOwnToTotal` (renderer
+  branch-free under shallow).
+- `ReducerOptions.CountLinks` Phase B short-circuit (Phase 1 stub
+  consumed by M6).
+- `ReducerOptions.Progress` (`ProgressHook` interface defined in
+  internal/reduce to avoid the dependency cycle).
+
+#### Walker
+
+- `fsiface.dirSource.Stat` (follow-symlinks) added alongside Lstat.
+  Test seam `fakeFS.Stat` mirrors the production API for injected
+  `-L` target resolution.
+- Per-entry filter pipeline now: `Lstat` → `-x` → `--exclude` → `-L`
+  target stat → post-resolve `-x` recheck → accounting (SPEC § 6.2
+  step 3).
+- `DirJob.RelPath` propagated at `pushSubdirs` (`filepath.Join(parent.
+  RelPath, childEntryName)`) for `--exclude` root-relative matching.
+- `rootDev` threaded through `workerLoop` → `processJob` per-`WalkRoot`
+  (no Walker-level caching; multi-operand `-x` is per-root).
+- `Walker.SetBrokenSymlinkReporter` + `SetCycleReporter`: dedicated
+  unconditional / verbose-only channels for `-L` diagnostics, kept
+  separate from the generic error logger so the user-facing strings
+  don't read as "walk error: ...".
+
+#### testfix
+
+- 7 deferred fixtures shipped: `NewBigDirSplit` (8990 files + 10
+  empty subdirs), `NewUnreadableSubdir` (chmod 0 via PostBuild +
+  Oracle.MarkUnreadable), `NewSymlinkAsOperand`,
+  `NewSymlinkToDirTrailingSlash`, `NewInTreeSymlinkNoFollow`,
+  `NewBrokenSymlinkInTree`, `NewFifoSpecial`.
+- `Spec.PostBuild` hook runs after on-disk materialization + oracle
+  seeding (used by UnreadableSubdir for chmod 0 + MarkUnreadable).
+- `Oracle.Mode` bit-modifiers: `Shallow()`, `CountLinks()`,
+  `Dereference()` (the dereference oracle is bit-only for now —
+  fixture-level `-L` round-trip is via end-to-end subprocess tests).
+
+#### Tests
+
+- 10× rerun bit-identity matrix expanded to 10 orthogonal flag combos
+  (Phase 1 baseline 4 + `--shallow` + `--si` + `--sort=name|count` +
+  `--reverse` + `--sort=name --reverse`).
+- du parity tests: `du -B1 -s`, `du -b -s` (Phase 1), `du -l -B1 -s`
+  (M6), `du -L -B1 -s` (M7). Auto-skip without GNU `du` 9.x.
+- Fuzz tests: `FuzzStripVolatile`, `FuzzJSONRender`,
+  `FuzzFormat` — satisfy SPEC § 11.3 "Fuzzing (Phase 2+): formatter
+  and JSON renderer".
+- `goleak.VerifyNone(t)` continues to pass across walker + reducer +
+  coordinator + progress tests.
+
 ### Phase 1 — MVP walker, two-phase reducer, exact-testable output (in progress)
 
 #### Walker

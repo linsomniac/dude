@@ -165,3 +165,77 @@ func TestJSONInterruptedField(t *testing.T) {
 		t.Errorf("interrupted = true; want false (no cancellation)")
 	}
 }
+
+// FuzzStripVolatile feeds arbitrary bytes into StripVolatile. The
+// function must not panic; for valid JSON inputs the output must
+// round-trip through json.Unmarshal. Required by SPEC § 11.3
+// "Fuzzing (Phase 2+): formatter and JSON renderer".
+func FuzzStripVolatile(f *testing.F) {
+	// Seed with the actual schema-v1 envelope.
+	f.Add([]byte(`{"schema":1,"roots":["/"],"started_at":"2026-01-01T00:00:00Z","elapsed_ms":42,"interrupted":false,"totals":{"bytes":0,"files":0,"dirs":0,"skipped_unreadable":0,"other_errors":0},"sections":[],"entries":[]}`))
+	f.Add([]byte(`{}`))
+	f.Add([]byte(`[]`))
+	f.Add([]byte(`null`))
+	f.Add([]byte(`"plain string"`))
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		got, err := StripVolatile(raw)
+		if err != nil {
+			// Errors are fine — the API contract allows them. Just
+			// verify we didn't return garbage.
+			if got != nil {
+				t.Errorf("StripVolatile returned (%q, %v); want (nil, err)", got, err)
+			}
+			return
+		}
+		// On success the output must be valid JSON.
+		var v any
+		if uerr := json.Unmarshal(got, &v); uerr != nil {
+			t.Errorf("StripVolatile output not valid JSON: %v\ninput:  %q\noutput: %q", uerr, raw, got)
+		}
+	})
+}
+
+// FuzzJSONRender exercises the production JSON renderer against
+// fuzzed inputs (operand strings + reducer-style Totals). Output must
+// be valid JSON, contain schema:1, and round-trip through StripVolatile.
+// Required by SPEC § 11.3 "Fuzzing (Phase 2+): formatter and JSON renderer".
+func FuzzJSONRender(f *testing.F) {
+	f.Add("/r", int64(0), int64(0), int64(0))
+	f.Add("/path with spaces/x", int64(100), int64(1), int64(1))
+	f.Add("\"quoted\"", int64(-1), int64(0), int64(0))
+	f.Add("\x00unicodeé", int64(1<<60), int64(1<<30), int64(50))
+	f.Fuzz(func(t *testing.T, operand string, bytesT, files, dirs int64) {
+		// Build a minimal Result with a single empty-root section.
+		node := &model.DirNode{Path: operand, RootIdx: 0, Bytes: bytesT, Files: files}
+		ri := &reduce.RootInfo{
+			Operand:      operand,
+			Spec:         model.RootSpec{Path: operand, Idx: 0, Kind: model.KindDir},
+			Node:         node,
+			AttributedTo: -1,
+		}
+		result := &reduce.Result{
+			Roots:  []*reduce.RootInfo{ri},
+			Totals: reduce.Totals{Bytes: bytesT, Files: files, Dirs: dirs},
+		}
+		var buf bytes.Buffer
+		err := JSON(&buf, result, []string{operand},
+			JSONOpts{Sort: SortOpts{Key: KeySize}}, time.Time{})
+		if err != nil {
+			t.Errorf("JSON render error: %v", err)
+			return
+		}
+		// Must parse as JSON.
+		var doc map[string]any
+		if uerr := json.Unmarshal(buf.Bytes(), &doc); uerr != nil {
+			t.Errorf("JSON output not valid: %v\n%s", uerr, buf.String())
+			return
+		}
+		if doc["schema"] != float64(1) {
+			t.Errorf("schema = %v; want 1", doc["schema"])
+		}
+		// Must survive StripVolatile.
+		if _, serr := StripVolatile(buf.Bytes()); serr != nil {
+			t.Errorf("StripVolatile failed on JSON output: %v\n%s", serr, buf.String())
+		}
+	})
+}

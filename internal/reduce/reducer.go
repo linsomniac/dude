@@ -11,19 +11,20 @@ import (
 )
 
 // ReducerOptions tunes the reducer's behavior. Phase 1 wires only
-// ApparentSize and RenderDepth; CountLinks and Shallow are Phase 2.
+// All fields shipped through Phase 2; Progress hook added in M9.
 type ReducerOptions struct {
 	// ApparentSize mirrors WalkOptions.ApparentSize. The reducer needs it
 	// for resolving RootEntry leaf Bytes from RootSpec (specials → 0 in
 	// apparent, regular files → Size, etc.). DirBatches already carry
 	// pre-resolved Entry.Bytes from the walker.
 	ApparentSize bool
-	// CountLinks (-l) — Phase 2.
+	// CountLinks (-l) skips lex-attribution; every sighting counts.
 	CountLinks bool
 	// RenderDepth bounds how deep DirNode.Leaves is retained after Phase B
 	// (1 = flat output; deeper for Phase 3 --tree).
 	RenderDepth int
-	// Shallow (Phase 2) skips Phase C rollup.
+	// Shallow skips Phase C rollup; node.Bytes is set to OwnBytes via a
+	// final copyOwnToTotal pass so the renderer stays branch-free.
 	Shallow bool
 	// Progress is an opt-in per-entry progress driver. Phase A calls
 	// AddEntry / AddErrs / AddDir as batches stream in. Nil disables
@@ -87,12 +88,13 @@ type dirKey struct {
 	Path    string
 }
 
-// Reducer holds Phase 1's accounting state. Single-goroutine — only Run
-// touches the maps. PHASE_1.md § 4.5 deviates from PHASE_1.md's New(cw,
-// opts) signature by dropping the *console.Writer argument: the reducer
-// only aggregates counts; the per-event sentinel message is the walker's
-// job via the perm callback (SPEC § 6.9 single-source-of-truth). When
-// Phase 2 wires --verbose error logging, the cw argument can be added back.
+// Reducer holds the cross-phase accounting state. Single-goroutine —
+// only Run touches the maps. The constructor deliberately omits the
+// *console.Writer argument from PHASE_1.md § 4.5: the reducer only
+// aggregates counts; user-facing messages are walker-side (perm
+// sentinel via the perm callback; -L diagnostics via the broken/cycle
+// channels). Progress is consumed through the ProgressHook interface
+// (`ReducerOptions.Progress`).
 type Reducer struct {
 	opts ReducerOptions
 
