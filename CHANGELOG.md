@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-### Phase 3 — Tree view & histograms (in progress)
+### Phase 3 — Tree view & histograms (released)
 
 #### CLI surface
 

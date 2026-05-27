@@ -202,13 +202,17 @@ func FuzzStripVolatile(f *testing.F) {
 // Required by SPEC § 11.3 / PHASE_2.md § 4.15.
 func FuzzJSONRender(f *testing.F) {
 	// Seeds span the key code paths: empty root, multi-child, leaf-
-	// root, attributed-to-another, error totals.
+	// root, attributed-to-another, error totals. Bit 0x8 toggles
+	// histograms — at least one seed sets it so the histograms-present
+	// path runs even under plain `go test` (without -fuzz).
 	f.Add("/r", int64(0), int64(0), int64(0), int64(0), int64(0), int(-1), uint8(0))
 	f.Add("/path with spaces/x", int64(100), int64(1), int64(1), int64(0), int64(0), int(-1), uint8(0))
 	f.Add("\"quoted\"", int64(-1), int64(0), int64(0), int64(0), int64(0), int(-1), uint8(0))
 	f.Add("\x00unicodeé", int64(1<<60), int64(1<<30), int64(50), int64(7), int64(3), int(-1), uint8(2))
 	f.Add("/r", int64(100), int64(5), int64(2), int64(1), int64(0), int(0), uint8(3))    // attributed_to=0
 	f.Add("/leaf", int64(42), int64(1), int64(0), int64(0), int64(0), int(-1), uint8(1)) // leaf root (kind=file)
+	f.Add("/r", int64(2048), int64(3), int64(2), int64(0), int64(0), int(-1), uint8(8))  // histograms enabled
+	f.Add("/r.txt", int64(500), int64(1), int64(1), int64(0), int64(0), int(-1), uint8(9))
 	f.Fuzz(func(t *testing.T, operand string, bytesT, files, dirs, permErr, otherErr int64, attributedTo int, kindBits uint8) {
 		// kindBits low byte: 0=dir, 1=file, 2=symlink, 3=special.
 		kind := model.KindDir
@@ -293,8 +297,27 @@ func FuzzJSONRender(f *testing.F) {
 			t.Errorf("schema = %v; want 1", doc["schema"])
 		}
 		// Must survive StripVolatile.
-		if _, serr := StripVolatile(buf.Bytes()); serr != nil {
+		stripped1, serr := StripVolatile(buf.Bytes())
+		if serr != nil {
 			t.Errorf("StripVolatile failed on JSON output: %v\n%s", serr, buf.String())
+			return
+		}
+		// Render the same Result a second time and assert StripVolatile
+		// equality — locks in the stable-subset invariant (SPEC § 9.4)
+		// for histogram-bearing outputs too (PHASE_3.md § 4.10).
+		var buf2 bytes.Buffer
+		if err := JSON(&buf2, result, []string{operand},
+			JSONOpts{Sort: SortOpts{Key: KeySize}}, time.Time{}); err != nil {
+			t.Errorf("JSON re-render error: %v", err)
+			return
+		}
+		stripped2, serr := StripVolatile(buf2.Bytes())
+		if serr != nil {
+			t.Errorf("StripVolatile failed on re-rendered output: %v", serr)
+			return
+		}
+		if !bytes.Equal(stripped1, stripped2) {
+			t.Errorf("stable subset not bit-identical across two renderings:\n#1: %s\n#2: %s", stripped1, stripped2)
 		}
 	})
 }
