@@ -85,19 +85,19 @@ func runDudeBinary(ctx context.Context, t *testing.T, args ...string) (string, s
 	return stdout.String(), stderr.String(), exitCode
 }
 
-// TestE2E_FixturesAgainstOracle: for each Phase 1 fixture, run dude
-// --json --bytes and assert totals.{bytes, files} match Oracle.Predict.
-func TestE2E_FixturesAgainstOracle(t *testing.T) {
-	type fix struct {
-		name     string
-		spec     func() *testfix.Spec
-		operands func(root string) []string
-		// hasOverlap: oracle prediction is the only valid reference (du
-		// dedups differently across overlap). Non-overlap fixtures should
-		// also match du -B1 -s.
-		hasOverlap bool
-	}
-	fixes := []fix{
+// fixDef defines one e2e fixture: how to build it, what operands to
+// invoke, whether it can be cross-checked against du, and which flag
+// combos are valid for it.
+type fixDef struct {
+	name       string
+	spec       func() *testfix.Spec
+	operands   func(root string) []string
+	hasOverlap bool // overlap fixtures only have Oracle as reference (not du)
+}
+
+// phase1Fixtures returns every fixture used by the e2e suite.
+func phase1Fixtures() []fixDef {
+	return []fixDef{
 		{name: "SmallFlatTree", spec: testfix.NewSmallFlatTree,
 			operands: func(r string) []string { return []string{r} }},
 		{name: "EmptyTree", spec: testfix.NewEmptyTree,
@@ -114,85 +114,228 @@ func TestE2E_FixturesAgainstOracle(t *testing.T) {
 			spec:       testfix.NewOverlappingDirOperands,
 			operands:   func(r string) []string { return []string{r, filepath.Join(r, "sub")} },
 			hasOverlap: true},
+		{name: "SparseAndZeroByte", spec: testfix.NewSparseAndZeroByte,
+			operands: func(r string) []string { return []string{r} }},
+		{name: "HardlinkAcrossRoots", spec: testfix.NewHardlinkAcrossRoots,
+			operands: func(r string) []string {
+				return []string{filepath.Join(r, "alpha"), filepath.Join(r, "beta")}
+			}},
+		{name: "Exact4096Dir", spec: testfix.NewExact4096Dir,
+			operands: func(r string) []string { return []string{filepath.Join(r, "d")} }},
 	}
-	for _, f := range fixes {
+}
+
+// TestE2E_FixturesAgainstOracle: for each Phase 1 fixture, run dude
+// --json --bytes in BOTH disk and apparent modes; assert totals AND
+// per-section (Bytes, OwnBytes, Files, AttributedTo) match
+// Oracle.Predict. For non-overlapping fixtures also assert du -B1 -s
+// parity (disk) and du -b -s parity (apparent).
+func TestE2E_FixturesAgainstOracle(t *testing.T) {
+	for _, f := range phase1Fixtures() {
+		f := f
 		t.Run(f.name, func(t *testing.T) {
 			built := f.spec().Build(t)
 			operands := f.operands(built.Root)
-			pred := built.Oracle.Predict(operands, testfix.ModeDisk)
-
-			args := append([]string{"--json", "--bytes"}, operands...)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			stdout, stderr, code := runDudeBinary(ctx, t, args...)
-			if code != 0 {
-				t.Fatalf("dude exit %d\nstderr:\n%s", code, stderr)
-			}
-
-			var doc map[string]any
-			if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
-				t.Fatalf("parse dude JSON: %v\n%s", err, stdout)
-			}
-			totals := doc["totals"].(map[string]any)
-			if got := int64(totals["bytes"].(float64)); got != pred.Totals.Bytes {
-				t.Errorf("totals.bytes: dude=%d oracle=%d", got, pred.Totals.Bytes)
-			}
-			if got := int64(totals["files"].(float64)); got != pred.Totals.Files {
-				t.Errorf("totals.files: dude=%d oracle=%d", got, pred.Totals.Files)
-			}
-
-			// du parity (non-overlapping only). du -B1 -s gives per-operand
-			// summaries; sum them.
-			if !f.hasOverlap && duBinary != "" {
-				cmd := exec.Command(duBinary, append([]string{"-B1", "-s"}, operands...)...)
-				duOut, err := cmd.Output()
-				if err != nil {
-					t.Logf("du run failed (may have unreadable bits); skipping parity")
-					return
+			for _, mode := range []testfix.Mode{testfix.ModeDisk, testfix.ModeApparent} {
+				mode := mode
+				modeName := "disk"
+				duFlag := "-B1"
+				apparentArgs := []string{}
+				if mode == testfix.ModeApparent {
+					modeName = "apparent"
+					duFlag = "-b"
+					apparentArgs = []string{"--apparent-size"}
 				}
-				var duSum int64
-				for _, line := range strings.Split(strings.TrimSpace(string(duOut)), "\n") {
-					fields := strings.Fields(line)
-					if len(fields) >= 1 {
-						if n, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
-							duSum += n
+				t.Run(modeName, func(t *testing.T) {
+					pred := built.Oracle.Predict(operands, mode)
+					args := append([]string{"--json", "--bytes"}, apparentArgs...)
+					args = append(args, operands...)
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					stdout, stderr, code := runDudeBinary(ctx, t, args...)
+					if code != 0 {
+						t.Fatalf("dude exit %d\nstderr:\n%s", code, stderr)
+					}
+					var doc map[string]any
+					if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+						t.Fatalf("parse dude JSON: %v\n%s", err, stdout)
+					}
+					totals := doc["totals"].(map[string]any)
+					if got := int64(totals["bytes"].(float64)); got != pred.Totals.Bytes {
+						t.Errorf("totals.bytes: dude=%d oracle=%d", got, pred.Totals.Bytes)
+					}
+					if got := int64(totals["files"].(float64)); got != pred.Totals.Files {
+						t.Errorf("totals.files: dude=%d oracle=%d", got, pred.Totals.Files)
+					}
+					// Per-section: Bytes, OwnBytes, Files, AttributedTo.
+					sections, _ := doc["sections"].([]any)
+					if len(sections) != len(pred.Sections) {
+						t.Fatalf("sections: dude=%d oracle=%d", len(sections), len(pred.Sections))
+					}
+					for i, predSec := range pred.Sections {
+						s := sections[i].(map[string]any)
+						if got := int64(s["bytes"].(float64)); got != predSec.Bytes {
+							t.Errorf("section[%d].bytes: dude=%d oracle=%d", i, got, predSec.Bytes)
+						}
+						if got := int64(s["own_bytes"].(float64)); got != predSec.OwnBytes {
+							t.Errorf("section[%d].own_bytes: dude=%d oracle=%d", i, got, predSec.OwnBytes)
+						}
+						if got := int64(s["files"].(float64)); got != predSec.Files {
+							t.Errorf("section[%d].files: dude=%d oracle=%d", i, got, predSec.Files)
+						}
+						// attributed_to: present in JSON only when set.
+						actualAttr := ""
+						if v, ok := s["attributed_to"]; ok {
+							actualAttr, _ = v.(string)
+						}
+						if actualAttr != predSec.AttributedTo {
+							t.Errorf("section[%d].attributed_to: dude=%q oracle=%q",
+								i, actualAttr, predSec.AttributedTo)
 						}
 					}
-				}
-				dudeBytes := int64(totals["bytes"].(float64))
-				if duSum != dudeBytes {
-					t.Errorf("du parity: dude=%d du=%d (delta=%d)", dudeBytes, duSum, dudeBytes-duSum)
-				}
+					// du parity (non-overlapping fixtures only).
+					if !f.hasOverlap && duBinary != "" {
+						cmd := exec.Command(duBinary, append([]string{duFlag, "-s"}, operands...)...)
+						duOut, err := cmd.Output()
+						if err == nil {
+							var duSum int64
+							for _, line := range strings.Split(strings.TrimSpace(string(duOut)), "\n") {
+								fields := strings.Fields(line)
+								if len(fields) >= 1 {
+									if n, e := strconv.ParseInt(fields[0], 10, 64); e == nil {
+										duSum += n
+									}
+								}
+							}
+							dudeBytes := int64(totals["bytes"].(float64))
+							if duSum != dudeBytes {
+								t.Errorf("du %s parity: dude=%d du=%d", duFlag, dudeBytes, duSum)
+							}
+						}
+					}
+				})
 			}
 		})
 	}
 }
 
-// TestE2E_TenXRerunBitIdentity: run dude --json against the same fixture
-// 10 times, strip volatile fields (started_at, elapsed_ms), assert all 10
-// outputs are byte-identical.
+// TestE2E_TenXRerunBitIdentity: for every Phase 1 fixture × every
+// Phase 1 flag combo (--bytes vs --human × disk vs --apparent-size),
+// run dude --json 10 times; strip volatile (started_at, elapsed_ms);
+// assert byte-identical. SPEC § 9.4 stable-subset oracle.
+//
+// AIDEV-NOTE: this is the PHASE_1.md § 6 "10× rerun stable-subset
+// bit-identity for every fixture under every flag combination Phase 1
+// supports" DoD item. Any nondeterministic walker/reducer behavior
+// (map iteration leaking into output order, race in attribution,
+// flaky tie-breaks under apparent mode) would surface here.
 func TestE2E_TenXRerunBitIdentity(t *testing.T) {
-	built := testfix.NewHardlinkAcrossDirs().Build(t)
-	var stripped [10][]byte
-	for i := 0; i < 10; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		stdout, stderr, code := runDudeBinary(ctx, t, "--json", "--bytes", built.Root)
-		cancel()
-		if code != 0 {
-			t.Fatalf("run %d: exit %d stderr=%s", i, code, stderr)
-		}
-		s, err := render.StripVolatile([]byte(stdout))
-		if err != nil {
-			t.Fatalf("run %d: StripVolatile: %v", i, err)
-		}
-		stripped[i] = s
-		// Sleep briefly so started_at differs.
-		time.Sleep(2 * time.Millisecond)
+	// Flag combos that affect stable-subset output. (--top truncates
+	// rows; we test the un-truncated path here. --verbose only changes
+	// stderr.)
+	flagCombos := [][]string{
+		{"--bytes"},
+		{"--human"},
+		{"--bytes", "--apparent-size"},
+		{"--human", "--apparent-size"},
 	}
-	for i := 1; i < 10; i++ {
-		if !bytes.Equal(stripped[0], stripped[i]) {
-			t.Errorf("10× rerun: run %d differs from run 0\n=== run 0 ===\n%s\n=== run %d ===\n%s",
-				i, stripped[0], i, stripped[i])
+	for _, f := range phase1Fixtures() {
+		f := f
+		t.Run(f.name, func(t *testing.T) {
+			built := f.spec().Build(t)
+			operands := f.operands(built.Root)
+			for _, fc := range flagCombos {
+				fc := fc
+				t.Run(strings.Join(fc, ","), func(t *testing.T) {
+					args := append([]string{"--json"}, fc...)
+					args = append(args, operands...)
+					var stripped [10][]byte
+					for i := 0; i < 10; i++ {
+						ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+						stdout, stderr, code := runDudeBinary(ctx, t, args...)
+						cancel()
+						if code != 0 {
+							t.Fatalf("run %d: exit %d stderr=%s", i, code, stderr)
+						}
+						s, err := render.StripVolatile([]byte(stdout))
+						if err != nil {
+							t.Fatalf("run %d: StripVolatile: %v", i, err)
+						}
+						stripped[i] = s
+						// Sleep so started_at differs in the raw JSON.
+						time.Sleep(1 * time.Millisecond)
+					}
+					for i := 1; i < 10; i++ {
+						if !bytes.Equal(stripped[0], stripped[i]) {
+							t.Errorf("run %d differs from run 0\n--- run 0 ---\n%s\n--- run %d ---\n%s",
+								i, stripped[0], i, stripped[i])
+							return
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestE2E_SubprocessSIGINTExitTwo: spawn the real dude binary against a
+// large fixture, send SIGINT mid-walk, verify exit code 2 and partial
+// JSON consistency. This is the PHASE_1.md § 6 / SPEC § 3.5 SIGINT DoD
+// item — the in-process TestE2E_ExitTwoOnCancelledContext below covers
+// the same exit-code path but doesn't exercise OS signal wiring.
+func TestE2E_SubprocessSIGINTExitTwo(t *testing.T) {
+	// Build a fixture big enough that the walk isn't done before we can
+	// SIGINT. 4096 small files in one dir + several subdirs.
+	dir := t.TempDir()
+	for i := 0; i < 8; i++ {
+		sub := filepath.Join(dir, "s"+strconv.Itoa(i))
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for j := 0; j < 512; j++ {
+			path := filepath.Join(sub, "f"+strconv.Itoa(j))
+			if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Throttle workers to 1 so the walk takes long enough to SIGINT.
+	cmd := exec.Command(dudeBinary, "--json", "--bytes", "--workers", "1", dir)
+	cmd.Stdout = new(bytes.Buffer)
+	cmd.Stderr = new(bytes.Buffer)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start dude: %v", err)
+	}
+
+	// Give it a tiny window to begin walking, then SIGINT.
+	time.Sleep(5 * time.Millisecond)
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("SIGINT: %v", err)
+	}
+
+	err := cmd.Wait()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		// If the walk finished before SIGINT (race), the process exits
+		// cleanly. Allow exit 0 OR exit 2.
+		if err == nil {
+			t.Skip("walk finished before SIGINT could land; race condition, skipping")
+		}
+		t.Fatalf("unexpected error type: %v", err)
+	}
+	code := ee.ExitCode()
+	if code != 2 && code != 0 {
+		t.Errorf("subprocess SIGINT: exit %d; want 2 (or 0 if race-finished)", code)
+	}
+	if code == 2 {
+		// Verify the JSON output is parseable + carries interrupted:true.
+		out := cmd.Stdout.(*bytes.Buffer).String()
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Errorf("partial JSON not parseable after SIGINT: %v\n%s", err, out)
+		} else if !doc["interrupted"].(bool) {
+			t.Errorf(`SIGINT exit 2 but "interrupted" field is false; JSON:\n%s`, out)
 		}
 	}
 }

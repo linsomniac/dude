@@ -817,3 +817,62 @@ func NewFileAsOperand() *Spec {
 		Files: []FileSpec{{Path: "f.txt", Bytes: []byte("file contents")}},
 	}
 }
+
+// NewSparseAndZeroByte materializes a zero-byte file alongside a regular
+// file. Asserts that st_size and st_blocks*512 can diverge in apparent
+// vs disk mode (PHASE_1.md § 4.11 sparse / zero-byte fixture).
+func NewSparseAndZeroByte() *Spec {
+	return &Spec{
+		Name: "SparseAndZeroByte",
+		Files: []FileSpec{
+			{Path: "empty", Bytes: nil},
+			{Path: "small", Bytes: []byte("small content")},
+		},
+	}
+}
+
+// NewHardlinkAcrossRoots: two CLI root operands share a hard-linked file
+// inode. Phase 1's leafInodes dedup spans roots (SPEC § 3.3 "the global
+// dedup maps carry between them"). Lex-min owner wins.
+func NewHardlinkAcrossRoots() *Spec {
+	return &Spec{
+		Name: "HardlinkAcrossRoots",
+		Dirs: []DirSpec{{Path: "alpha"}, {Path: "beta"}},
+		Hard: []HardSpec{
+			{Paths: []string{"alpha/shared", "beta/shared"}, Bytes: []byte("shared inode bytes")},
+		},
+		Files: []FileSpec{
+			{Path: "alpha/own", Bytes: []byte("alpha-only")},
+			{Path: "beta/own", Bytes: []byte("beta-only")},
+		},
+	}
+}
+
+// NewExact4096Dir: a directory with exactly 4096 regular files. Exercises
+// the SPEC § 6.2 step 4 split-batch boundary — one Continued: true batch
+// plus one Continued: false batch with zero entries. The reducer must
+// still attribute all 4096 entries correctly.
+func NewExact4096Dir() *Spec {
+	files := make([]FileSpec, 4096)
+	for i := range files {
+		files[i] = FileSpec{
+			Path:  filepath.Join("d", "f"+intToStr(i)),
+			Bytes: []byte{0x00},
+		}
+	}
+	return &Spec{Name: "Exact4096Dir", Files: files}
+}
+
+func intToStr(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
