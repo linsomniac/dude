@@ -238,6 +238,10 @@ type Oracle struct {
 	leaves map[string]*leafEntry
 	// dirs is keyed by absolute path.
 	dirs map[string]*dirEntry
+	// unreadable tracks directories the test marked inaccessible via
+	// MarkUnreadable; each contributes 1 to ExpectedTotals.SkippedUnreadable
+	// when Predict encounters it.
+	unreadable map[string]struct{}
 }
 
 type leafEntry struct {
@@ -280,6 +284,36 @@ func (o *Oracle) addDir(path string, info dirInfo) {
 		Dev:  info.Dev,
 		Ino:  info.Ino,
 		Disk: info.Blocks * 512,
+	}
+}
+
+// MarkUnreadable annotates `path` as an inaccessible directory (chmod 0
+// or analogous). Predict drops every leaf/dir strictly under `path` from
+// its prediction (production's walker fails to enumerate them) and bumps
+// expectedPermDenied so callers can assert Totals.PermDenied. The
+// directory `path` itself stays in oracle.dirs — its self-bytes are
+// pre-stat'd from the parent's enumeration (SPEC § 6.2 step 1 EACCES
+// branch), so the row still appears with non-zero SelfBytes.
+//
+// AIDEV-NOTE: PostBuild calls this AFTER Build's filepath.WalkDir has
+// already seeded everything; MarkUnreadable just prunes. The chmod 0
+// itself happens in the PostBuild callback (separate from the oracle).
+func (o *Oracle) MarkUnreadable(path string) {
+	if o.unreadable == nil {
+		o.unreadable = make(map[string]struct{})
+	}
+	o.unreadable[path] = struct{}{}
+	// Prune any leaves or dirs under (but not including) `path`.
+	prefix := path + string(filepath.Separator)
+	for lp := range o.leaves {
+		if strings.HasPrefix(lp, prefix) {
+			delete(o.leaves, lp)
+		}
+	}
+	for dp := range o.dirs {
+		if strings.HasPrefix(dp, prefix) {
+			delete(o.dirs, dp)
+		}
 	}
 }
 
@@ -589,12 +623,26 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 		}
 	}
 
+	// SkippedUnreadable: every MarkUnreadable'd dir reachable from any
+	// directory operand contributes 1 to the count (the production walker
+	// emits one PermDenied per EACCES'd directory).
+	var skippedUnreadable int64
+	for u := range o.unreadable {
+		for _, oc := range opCtxs {
+			if oc.Kind == KindDir && isUnder(u, oc.Path) {
+				skippedUnreadable++
+				break
+			}
+		}
+	}
+
 	return &ExpectedScenario{
 		Sections: sections,
 		Totals: ExpectedTotals{
-			Bytes: totalBytes,
-			Files: totalFiles,
-			Dirs:  totalDirs,
+			Bytes:             totalBytes,
+			Files:             totalFiles,
+			Dirs:              totalDirs,
+			SkippedUnreadable: skippedUnreadable,
 		},
 	}
 }
@@ -892,21 +940,28 @@ func intToStr(n int) string {
 	return string(b[i:])
 }
 
-// NewBigDirSplit: ~9000 regular files in one dir. Exercises ≥2 mid-stream
-// DirBatch splits (4096-cap streaming per SPEC § 6.2 step 4). Confirms
-// ErrCounts reset between Continued: true batches and that the reducer
-// attaches all chunks of the same (RootIdx, DirPath) to the same DirNode
-// (PHASE_2.md § 4.11).
+// NewBigDirSplit: ~9000 entries in one dir (mix of regular files and a
+// handful of empty subdirs, per PHASE_2.md § 4.11). Exercises ≥2
+// mid-stream DirBatch splits (4096-cap streaming per SPEC § 6.2 step 4)
+// AND verifies the reducer's subdir-vs-leaf handling across splits.
+// Confirms ErrCounts reset between Continued: true batches and that the
+// reducer attaches all chunks of the same (RootIdx, DirPath) to the same
+// DirNode.
 func NewBigDirSplit() *Spec {
-	const n = 9000
-	files := make([]FileSpec, n)
+	const totalFiles = 8990
+	const totalDirs = 10
+	files := make([]FileSpec, totalFiles)
 	for i := range files {
 		files[i] = FileSpec{
 			Path:  filepath.Join("big", "f"+intToStr(i)),
 			Bytes: []byte{0x00},
 		}
 	}
-	return &Spec{Name: "BigDirSplit", Files: files}
+	dirs := make([]DirSpec, totalDirs)
+	for i := range dirs {
+		dirs[i] = DirSpec{Path: filepath.Join("big", "d"+intToStr(i))}
+	}
+	return &Spec{Name: "BigDirSplit", Files: files, Dirs: dirs}
 }
 
 // NewUnreadableSubdir: a directory tree where one subdir is chmod 0o000.
@@ -934,6 +989,10 @@ func NewUnreadableSubdir() *Spec {
 			t.Cleanup(func() {
 				_ = os.Chmod(locked, 0o755)
 			})
+			// Tell the oracle the locked subdir is inaccessible — its
+			// children should be pruned from the prediction and
+			// SkippedUnreadable should bump by 1.
+			oracle.MarkUnreadable(locked)
 		},
 	}
 }
@@ -967,14 +1026,15 @@ func NewSymlinkToDirTrailingSlash() *Spec {
 	}
 }
 
-// NewInTreeSymlinkNoFollow: /r/f (regular) + /r/link -> f, walking /r.
-// Without -L: both /r/f and /r/link appear; the symlink contributes its
-// own (link-inode) bytes, not the target's. With -L (M7): the link
-// resolves to f's inode, deduped via leafInodes.
+// NewInTreeSymlinkNoFollow: /r/f (regular, 100 bytes per PHASE_2.md
+// § 4.11) + /r/link -> f, walking /r. Without -L: both /r/f and
+// /r/link appear; the symlink contributes its own (link-inode) bytes,
+// not the target's. With -L (M7): the link resolves to f's inode,
+// deduped via leafInodes.
 func NewInTreeSymlinkNoFollow() *Spec {
 	return &Spec{
 		Name:  "InTreeSymlinkNoFollow",
-		Files: []FileSpec{{Path: "f", Bytes: []byte("the target file content")}},
+		Files: []FileSpec{{Path: "f", Bytes: make([]byte, 100)}},
 		Links: []LinkSpec{{Path: "link", Target: "f"}},
 	}
 }

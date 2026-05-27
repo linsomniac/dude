@@ -214,36 +214,63 @@ func TestEmptyTree(t *testing.T) {
 	}
 }
 
-// TestBigDirSplit: 9000 files in one dir; verify the reducer accounts
-// every entry once across multiple Continued:true batches.
-func TestBigDirSplit(t *testing.T) {
-	spec := testfix.NewBigDirSplit()
-	built := spec.Build(t)
-	pred := built.Oracle.Predict([]string{built.Root}, testfix.ModeDisk)
-	result := runDude(t, built.Root, []string{built.Root},
-		model.WalkOptions{Workers: 1},
-		reduce.ReducerOptions{RenderDepth: 1})
-	if result.Totals.Files != pred.Totals.Files {
-		t.Errorf("Totals.Files: actual=%d predicted=%d", result.Totals.Files, pred.Totals.Files)
-	}
-	if result.Totals.Files != 9000 {
-		t.Errorf("Files=%d; want 9000 (regression: split-batch streaming dropped or duplicated rows)", result.Totals.Files)
+// runBothModes invokes a per-mode subtest with each accounting mode set
+// consistently on WalkOptions and ReducerOptions.
+func runBothModes(t *testing.T, fn func(t *testing.T, mode testfix.Mode)) {
+	t.Helper()
+	for _, mode := range []testfix.Mode{testfix.ModeDisk, testfix.ModeApparent} {
+		mode := mode
+		name := "disk"
+		if mode == testfix.ModeApparent {
+			name = "apparent"
+		}
+		t.Run(name, func(t *testing.T) { fn(t, mode) })
 	}
 }
 
+// TestBigDirSplit: ~9000 entries (files + empty subdirs) in one dir;
+// verify the reducer accounts every entry once across multiple
+// Continued:true batches in BOTH disk and apparent modes.
+func TestBigDirSplit(t *testing.T) {
+	spec := testfix.NewBigDirSplit()
+	built := spec.Build(t)
+	runBothModes(t, func(t *testing.T, mode testfix.Mode) {
+		pred := built.Oracle.Predict([]string{built.Root}, mode)
+		result := runDude(t, built.Root, []string{built.Root},
+			model.WalkOptions{Workers: 1, ApparentSize: mode == testfix.ModeApparent},
+			reduce.ReducerOptions{RenderDepth: 1, ApparentSize: mode == testfix.ModeApparent})
+		if result.Totals.Files != pred.Totals.Files {
+			t.Errorf("Totals.Files: actual=%d predicted=%d", result.Totals.Files, pred.Totals.Files)
+		}
+		if result.Totals.Bytes != pred.Totals.Bytes {
+			t.Errorf("Totals.Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+		}
+	})
+}
+
 // TestUnreadableSubdir: chmod 0 subdir surfaces as PermDenied=1; the
-// dir's row still appears with its pre-stat'd self-bytes.
+// dir's row still appears with its pre-stat'd self-bytes. Asserts full
+// Oracle round-trip with MarkUnreadable-aware prediction.
 func TestUnreadableSubdir(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses chmod 0 — skip under euid=0")
 	}
 	spec := testfix.NewUnreadableSubdir()
 	built := spec.Build(t)
+	pred := built.Oracle.Predict([]string{built.Root}, testfix.ModeDisk)
 	result := runDude(t, built.Root, []string{built.Root},
 		model.WalkOptions{Workers: 1},
 		reduce.ReducerOptions{RenderDepth: 1})
 	if result.Totals.PermDenied != 1 {
 		t.Errorf("PermDenied=%d; want 1", result.Totals.PermDenied)
+	}
+	if result.Totals.PermDenied != pred.Totals.SkippedUnreadable {
+		t.Errorf("PermDenied=%d vs Oracle.SkippedUnreadable=%d (must agree)",
+			result.Totals.PermDenied, pred.Totals.SkippedUnreadable)
+	}
+	if result.Totals.Files != pred.Totals.Files {
+		t.Errorf("Files: actual=%d predicted=%d (only `ok/a` should be counted)",
+			result.Totals.Files, pred.Totals.Files)
 	}
 	// The locked subdir's DirNode should exist with self-bytes > 0 even
 	// though its contents are inaccessible.
@@ -263,63 +290,94 @@ func TestUnreadableSubdir(t *testing.T) {
 }
 
 // TestSymlinkAsOperand: a symlink-as-operand in Phase 1 (no -L) accounts
-// for its own link-inode bytes, not the target's.
+// for its own link-inode bytes, not the target's. Both disk and
+// apparent modes are exercised because apparent (st_size = path-length)
+// is the more discriminating check.
 func TestSymlinkAsOperand(t *testing.T) {
 	spec := testfix.NewSymlinkAsOperand()
 	built := spec.Build(t)
 	op := filepath.Join(built.Root, "link")
-	pred := built.Oracle.Predict([]string{op}, testfix.ModeDisk)
-	result := runDude(t, built.Root, []string{op},
-		model.WalkOptions{Workers: 1},
-		reduce.ReducerOptions{RenderDepth: 1})
-	if result.Totals.Bytes != pred.Totals.Bytes {
-		t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
-	}
-	if result.Roots[0].Spec.Kind != model.KindSymlink {
-		t.Errorf("operand Kind=%v; want KindSymlink", result.Roots[0].Spec.Kind)
-	}
+	runBothModes(t, func(t *testing.T, mode testfix.Mode) {
+		pred := built.Oracle.Predict([]string{op}, mode)
+		result := runDude(t, built.Root, []string{op},
+			model.WalkOptions{Workers: 1, ApparentSize: mode == testfix.ModeApparent},
+			reduce.ReducerOptions{RenderDepth: 1, ApparentSize: mode == testfix.ModeApparent})
+		if result.Totals.Bytes != pred.Totals.Bytes {
+			t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+		}
+		if result.Roots[0].Spec.Kind != model.KindSymlink {
+			t.Errorf("operand Kind=%v; want KindSymlink", result.Roots[0].Spec.Kind)
+		}
+		// In apparent mode, the symlink's bytes equal its path-length
+		// (`target` = 6 bytes), NOT the 100-byte target's content. Verify.
+		if mode == testfix.ModeApparent && result.Totals.Bytes >= 100 {
+			t.Errorf("apparent Bytes=%d looks like the target was followed (no-L should account link-path-length)", result.Totals.Bytes)
+		}
+	})
 }
 
-// TestInTreeSymlinkNoFollow: walking /r emits two leaf rows; total
-// equals their summed link/file inode bytes (no double-count).
+// TestInTreeSymlinkNoFollow: walking /r emits two leaf rows (real + link);
+// total equals their summed link/file inode bytes (no double-count).
+// Apparent mode is required to verify the symlink contributes path-length
+// not target-content.
 func TestInTreeSymlinkNoFollow(t *testing.T) {
 	spec := testfix.NewInTreeSymlinkNoFollow()
 	built := spec.Build(t)
-	pred := built.Oracle.Predict([]string{built.Root}, testfix.ModeDisk)
-	result := runDude(t, built.Root, []string{built.Root},
-		model.WalkOptions{Workers: 1},
-		reduce.ReducerOptions{RenderDepth: 1})
-	if result.Totals.Bytes != pred.Totals.Bytes {
-		t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
-	}
-	if result.Totals.Files != pred.Totals.Files {
-		t.Errorf("Files: actual=%d predicted=%d (2 leaves expected: real file + symlink)",
-			result.Totals.Files, pred.Totals.Files)
-	}
+	runBothModes(t, func(t *testing.T, mode testfix.Mode) {
+		pred := built.Oracle.Predict([]string{built.Root}, mode)
+		result := runDude(t, built.Root, []string{built.Root},
+			model.WalkOptions{Workers: 1, ApparentSize: mode == testfix.ModeApparent},
+			reduce.ReducerOptions{RenderDepth: 1, ApparentSize: mode == testfix.ModeApparent})
+		if result.Totals.Bytes != pred.Totals.Bytes {
+			t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+		}
+		if result.Totals.Files != pred.Totals.Files {
+			t.Errorf("Files: actual=%d predicted=%d", result.Totals.Files, pred.Totals.Files)
+		}
+		if result.Totals.Files != 2 {
+			t.Errorf("Files=%d; want 2 (real + link)", result.Totals.Files)
+		}
+	})
 }
 
 // TestBrokenSymlinkInTree: without -L, the broken symlink is fine — its
-// own link-inode bytes are accounted; OtherErrors stays 0.
+// own link-inode bytes are accounted; OtherErrors stays 0. Apparent mode
+// is required so the link's path-length is visible (disk often shows 0
+// blocks for short symlinks).
 func TestBrokenSymlinkInTree(t *testing.T) {
 	spec := testfix.NewBrokenSymlinkInTree()
 	built := spec.Build(t)
-	pred := built.Oracle.Predict([]string{built.Root}, testfix.ModeDisk)
-	result := runDude(t, built.Root, []string{built.Root},
-		model.WalkOptions{Workers: 1},
-		reduce.ReducerOptions{RenderDepth: 1})
-	if result.Totals.Bytes != pred.Totals.Bytes {
-		t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
-	}
-	if result.Totals.OtherErrors != 0 {
-		t.Errorf("OtherErrors=%d; want 0 (broken symlink without -L is not an error)", result.Totals.OtherErrors)
-	}
+	runBothModes(t, func(t *testing.T, mode testfix.Mode) {
+		pred := built.Oracle.Predict([]string{built.Root}, mode)
+		result := runDude(t, built.Root, []string{built.Root},
+			model.WalkOptions{Workers: 1, ApparentSize: mode == testfix.ModeApparent},
+			reduce.ReducerOptions{RenderDepth: 1, ApparentSize: mode == testfix.ModeApparent})
+		if result.Totals.Bytes != pred.Totals.Bytes {
+			t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+		}
+		if result.Totals.OtherErrors != 0 {
+			t.Errorf("OtherErrors=%d; want 0 (broken symlink without -L is not an error)", result.Totals.OtherErrors)
+		}
+		// Both broken + real are present.
+		if result.Totals.Files != 2 {
+			t.Errorf("Files=%d; want 2 (broken + real)", result.Totals.Files)
+		}
+		// Apparent mode: the broken symlink contributes its path-length
+		// (`definitely-does-not-exist` = 25 bytes), proving the link was
+		// accounted, not dropped.
+		if mode == testfix.ModeApparent {
+			// real content (12 bytes) + link path length (25) = 37
+			if result.Totals.Bytes < 25 {
+				t.Errorf("apparent Bytes=%d; want >= 25 (link path-length proves broken symlink is accounted)", result.Totals.Bytes)
+			}
+		}
+	})
 }
 
-// TestSymlinkToDirTrailingSlash: without -L, trailing-slash semantics
-// land at the operand stage — Phase 1's CLI prepareOperand follows the
-// symlink to its directory target and walks. We assert the underlying
-// fixture builds correctly. End-to-end trailing-slash semantics ride on
-// the cmd/dude e2e tests; here we just check the fixture is sane.
+// TestSymlinkToDirTrailingSlash_FixtureSanity: the testfix-level test
+// just confirms the on-disk layout (the trailing-slash CLI semantics
+// require prepareOperand and ride on cmd/dude/e2e_test.go's
+// TestE2E_SymlinkToDirTrailingSlash).
 func TestSymlinkToDirTrailingSlash_FixtureSanity(t *testing.T) {
 	spec := testfix.NewSymlinkToDirTrailingSlash()
 	built := spec.Build(t)
@@ -331,22 +389,47 @@ func TestSymlinkToDirTrailingSlash_FixtureSanity(t *testing.T) {
 	if fi.Mode()&modeSymlink == 0 {
 		t.Errorf("expected symlink at %s, got mode=%v", linkPath, fi.Mode())
 	}
+	// Sanity-check the target dir actually contains both files.
+	for _, f := range []string{"d/f1", "d/f2"} {
+		if _, err := os.Stat(filepath.Join(built.Root, f)); err != nil {
+			t.Errorf("missing target child %s: %v", f, err)
+		}
+	}
 }
 
 // TestFifoSpecial: FIFO accounts at st_blocks*512 in disk mode (typically
-// 0) and 0 in apparent mode.
+// 0) and 0 in apparent mode. Asserts the FIFO actually appears as
+// KindSpecial in the result (not silently dropped).
 func TestFifoSpecial(t *testing.T) {
 	spec := testfix.NewFifoSpecial()
 	built := spec.Build(t)
-	for _, mode := range []testfix.Mode{testfix.ModeDisk, testfix.ModeApparent} {
+	runBothModes(t, func(t *testing.T, mode testfix.Mode) {
 		pred := built.Oracle.Predict([]string{built.Root}, mode)
 		result := runDude(t, built.Root, []string{built.Root},
 			model.WalkOptions{Workers: 1, ApparentSize: mode == testfix.ModeApparent},
 			reduce.ReducerOptions{RenderDepth: 1, ApparentSize: mode == testfix.ModeApparent})
 		if result.Totals.Bytes != pred.Totals.Bytes {
-			t.Errorf("mode=%v Bytes: actual=%d predicted=%d", mode, result.Totals.Bytes, pred.Totals.Bytes)
+			t.Errorf("Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
 		}
-	}
+		// Find the FIFO row by name + kind.
+		var pipe *model.LeafResult
+		for _, l := range result.Roots[0].Node.Leaves {
+			if l.Name == "pipe" {
+				pipe = l
+				break
+			}
+		}
+		if pipe == nil {
+			t.Fatalf("FIFO `pipe` not present in result leaves (was it silently dropped?)")
+		}
+		if pipe.Kind != model.KindSpecial {
+			t.Errorf("pipe.Kind=%v; want KindSpecial", pipe.Kind)
+		}
+		// Two leaves total: pipe + regular.
+		if result.Totals.Files != 2 {
+			t.Errorf("Files=%d; want 2 (pipe + regular)", result.Totals.Files)
+		}
+	})
 }
 
 // TestFileAsOperand: a file used as a root operand.

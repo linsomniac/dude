@@ -219,6 +219,68 @@ func TestE2E_FixturesAgainstOracle(t *testing.T) {
 	}
 }
 
+// TestE2E_SymlinkToDirTrailingSlash: SPEC § 6.3 step 2's POSIX
+// trailing-slash rule. When the operand ends with `/` AND Lstat reveals
+// a symlink, the CLI does a second Stat that follows the link and walks
+// the target as a directory. End-to-end via real subprocess so
+// prepareOperand's logic is fully exercised.
+//
+// AIDEV-NOTE: the testfix-level test only confirms the on-disk layout;
+// the trailing-slash CLI semantics require prepareOperand to be invoked,
+// which is cmd/dude/main.go's job. Hence the subprocess test here.
+func TestE2E_SymlinkToDirTrailingSlash(t *testing.T) {
+	built := testfix.NewSymlinkToDirTrailingSlash().Build(t)
+	operand := filepath.Join(built.Root, "link") + "/"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stdout, stderr, code := runDudeBinary(ctx, t, "--json", "--bytes", operand)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr)
+	}
+	// Parse and verify the operand was walked as a directory (one section,
+	// kind=dir, with both f1 and f2 visible).
+	var doc struct {
+		Sections []struct {
+			Operand string `json:"operand"`
+			Path    string `json:"path"`
+			Kind    string `json:"kind"`
+			Entries []struct {
+				Path string `json:"path"`
+				Kind string `json:"kind"`
+			} `json:"entries"`
+		} `json:"sections"`
+		Totals struct {
+			Files int64 `json:"files"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("parse JSON: %v\n%s", err, stdout)
+	}
+	if len(doc.Sections) != 1 {
+		t.Fatalf("Sections=%d; want 1", len(doc.Sections))
+	}
+	s := doc.Sections[0]
+	if s.Kind != "dir" {
+		t.Errorf("section.Kind=%q; want \"dir\" (trailing-slash + Lstat=symlink should follow to target)", s.Kind)
+	}
+	if doc.Totals.Files != 2 {
+		t.Errorf("Totals.Files=%d; want 2 (f1 + f2 from target dir)", doc.Totals.Files)
+	}
+	// Both f1 and f2 should appear as direct-child entries.
+	wantNames := map[string]bool{"f1": false, "f2": false}
+	for _, e := range s.Entries {
+		base := filepath.Base(e.Path)
+		if _, ok := wantNames[base]; ok {
+			wantNames[base] = true
+		}
+	}
+	for name, found := range wantNames {
+		if !found {
+			t.Errorf("expected target file %s in section.Entries, not found", name)
+		}
+	}
+}
+
 // TestE2E_TenXRerunBitIdentity: for every Phase 1 fixture × every
 // Phase 1 flag combo (--bytes vs --human × disk vs --apparent-size),
 // run dude --json 10 times; strip volatile (started_at, elapsed_ms);
