@@ -433,38 +433,68 @@ func TestFifoSpecial(t *testing.T) {
 }
 
 // TestShallowOracleRoundTrip: runs --shallow oracle prediction against
-// the actual reducer for a 2-level tree. Confirms Mode.Shallow's
-// dirOwnBytes/dirOwnFiles agree with reducer's copyOwnToTotal path.
+// the actual reducer in both single-operand and overlapping-operand
+// scenarios. The overlapping case exercises cross-operand inode
+// attribution under shallow, which is the interaction most likely to
+// expose reducer/oracle divergence in root-only totals (PHASE_2.md
+// § 4.4.1 + § 4.11 — Oracle.Mode.Shallow contract).
 func TestShallowOracleRoundTrip(t *testing.T) {
-	spec := testfix.NewOverlappingDirOperands()
-	built := spec.Build(t)
-	for _, base := range []testfix.Mode{testfix.ModeDisk, testfix.ModeApparent} {
-		base := base
-		shallow := base.Shallow()
-		name := "disk-shallow"
-		if base == testfix.ModeApparent {
-			name = "apparent-shallow"
-		}
-		t.Run(name, func(t *testing.T) {
-			pred := built.Oracle.Predict([]string{built.Root}, shallow)
-			result := runDude(t, built.Root, []string{built.Root},
-				model.WalkOptions{Workers: 1, ApparentSize: base == testfix.ModeApparent},
-				reduce.ReducerOptions{RenderDepth: 1, ApparentSize: base == testfix.ModeApparent, Shallow: true})
-			if result.Totals.Bytes != pred.Totals.Bytes {
-				t.Errorf("Totals.Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
-			}
-			if result.Totals.Files != pred.Totals.Files {
-				t.Errorf("Totals.Files: actual=%d predicted=%d", result.Totals.Files, pred.Totals.Files)
-			}
-			// Section root: Node.Bytes equals OwnBytes (renderer reads
-			// Bytes; copyOwnToTotal made them equal).
-			if result.Roots[0].Node.Bytes != result.Roots[0].Node.OwnBytes {
-				t.Errorf("shallow: section.Bytes (%d) != OwnBytes (%d)",
-					result.Roots[0].Node.Bytes, result.Roots[0].Node.OwnBytes)
-			}
-			if result.Roots[0].Node.OwnBytes != pred.Sections[0].OwnBytes {
-				t.Errorf("section.OwnBytes: actual=%d predicted=%d",
-					result.Roots[0].Node.OwnBytes, pred.Sections[0].OwnBytes)
+	scenarios := []struct {
+		name     string
+		spec     func() *testfix.Spec
+		operands func(root string) []string
+	}{
+		{"SmallFlatTree-single",
+			testfix.NewSmallFlatTree,
+			func(r string) []string { return []string{r} }},
+		{"OverlappingDirOperands-pair",
+			testfix.NewOverlappingDirOperands,
+			func(r string) []string { return []string{r, filepath.Join(r, "sub")} }},
+	}
+	for _, sc := range scenarios {
+		sc := sc
+		t.Run(sc.name, func(t *testing.T) {
+			built := sc.spec().Build(t)
+			ops := sc.operands(built.Root)
+			for _, base := range []testfix.Mode{testfix.ModeDisk, testfix.ModeApparent} {
+				base := base
+				shallow := base.Shallow()
+				modeName := "disk-shallow"
+				if base == testfix.ModeApparent {
+					modeName = "apparent-shallow"
+				}
+				t.Run(modeName, func(t *testing.T) {
+					pred := built.Oracle.Predict(ops, shallow)
+					result := runDude(t, built.Root, ops,
+						model.WalkOptions{Workers: 1, ApparentSize: base == testfix.ModeApparent},
+						reduce.ReducerOptions{RenderDepth: 1, ApparentSize: base == testfix.ModeApparent, Shallow: true})
+					if result.Totals.Bytes != pred.Totals.Bytes {
+						t.Errorf("Totals.Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+					}
+					if result.Totals.Files != pred.Totals.Files {
+						t.Errorf("Totals.Files: actual=%d predicted=%d", result.Totals.Files, pred.Totals.Files)
+					}
+					// Every operand's section: Bytes/OwnBytes/Files agree.
+					if len(result.Roots) != len(pred.Sections) {
+						t.Fatalf("Roots=%d Sections=%d (must agree)", len(result.Roots), len(pred.Sections))
+					}
+					for i := range result.Roots {
+						ri := result.Roots[i]
+						ps := pred.Sections[i]
+						if ri.Node.Bytes != ri.Node.OwnBytes {
+							t.Errorf("op[%d] shallow: Node.Bytes (%d) != OwnBytes (%d)",
+								i, ri.Node.Bytes, ri.Node.OwnBytes)
+						}
+						if ri.Node.OwnBytes != ps.OwnBytes {
+							t.Errorf("op[%d] OwnBytes: actual=%d predicted=%d",
+								i, ri.Node.OwnBytes, ps.OwnBytes)
+						}
+						if ri.Node.Files != ri.Node.OwnFiles {
+							t.Errorf("op[%d] shallow: Node.Files (%d) != OwnFiles (%d)",
+								i, ri.Node.Files, ri.Node.OwnFiles)
+						}
+					}
+				})
 			}
 		})
 	}
