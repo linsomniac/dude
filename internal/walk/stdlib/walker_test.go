@@ -67,21 +67,23 @@ func runWalk(t *testing.T, w *Walker, ctx context.Context, opts model.WalkOption
 	return batches, err
 }
 
-// statForRoot stats the on-disk path and returns a RootSpec.
+// statForRoot stats the on-disk path and returns a RootSpec. Blocks is
+// returned in BYTES (raw st_blocks × 512), matching the RootSpec.Blocks
+// contract in types.go / SPEC § 6.3.
 func statForRoot(t *testing.T, root string, idx int) model.RootSpec {
 	t.Helper()
 	fi, err := os.Lstat(root)
 	if err != nil {
 		t.Fatalf("lstat %s: %v", root, err)
 	}
-	dev, ino, _, blocks, _ := statInfo(fi)
+	dev, ino, _, rawBlocks, _ := statInfo(fi)
 	kind := classifyKind(fi)
 	return model.RootSpec{
 		Path:   root,
 		Idx:    idx,
 		Dev:    dev,
 		Ino:    ino,
-		Blocks: blocks,
+		Blocks: rawBlocks * 512,
 		Size:   fi.Size(),
 		Kind:   kind,
 	}
@@ -494,7 +496,7 @@ func TestWalkerInjected_OpenEACCESNonRoot(t *testing.T) {
 		Idx:    0,
 		Dev:    1,
 		Ino:    1,
-		Blocks: 8,
+		Blocks: 8 * 512,
 		Size:   4096,
 		Kind:   model.KindDir,
 	}
@@ -551,7 +553,7 @@ func TestWalkerInjected_OpenENOENTNonRoot(t *testing.T) {
 		lstatFor: map[string]fs.FileInfo{sub: subFI},
 	}
 	w := newWalkerWithSource(f)
-	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
 	if err != nil {
 		t.Fatal(err)
@@ -611,7 +613,7 @@ func TestWalkerInjected_PerEntryMetadataErrorClassification(t *testing.T) {
 	var permCalls []string
 	w := newWalkerWithSource(f)
 	w.SetPermReporter(func(p string) { permCalls = append(permCalls, p) })
-	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
 	if err != nil {
 		t.Fatal(err)
@@ -659,7 +661,7 @@ func TestWalkerInjected_ErrCountsResetBetweenContinuedBatches(t *testing.T) {
 		lstatErr:    lstatErr,
 	}
 	w := newWalkerWithSource(f)
-	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
 	if err != nil {
 		t.Fatal(err)
@@ -727,7 +729,7 @@ func TestWalkerInjected_ReaddirEACCESMidstreamNonRoot(t *testing.T) {
 	w := newWalkerWithSource(f)
 	w.SetPermReporter(func(p string) { permCalls = append(permCalls, p) })
 
-	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
 	if err != nil {
 		t.Fatal(err)
@@ -771,7 +773,7 @@ func TestWalkerInjected_ReaddirEACCESMidstreamRootFatal(t *testing.T) {
 		},
 	}
 	w := newWalkerWithSource(f)
-	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	_, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
 	if err == nil {
 		t.Fatal("root WalkRoot returned nil; want EACCES root-fatal")
@@ -802,7 +804,7 @@ func TestWalkerInjected_ReaddirENOENTMidstreamNonRoot(t *testing.T) {
 		},
 	}
 	w := newWalkerWithSource(f)
-	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
 	if err != nil {
 		t.Fatal(err)
@@ -845,7 +847,7 @@ func TestWalkerInjected_ReaddirOtherErrorMidstreamNonRoot(t *testing.T) {
 		},
 	}
 	w := newWalkerWithSource(f)
-	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
 	if err != nil {
 		t.Fatal(err)
@@ -888,7 +890,7 @@ func TestWalkerInjected_CancellationDuringWalk(t *testing.T) {
 	}
 	w := newWalkerWithSource(f)
 
-	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Unbuffered sink: drainer goroutine reads it; outer goroutine cancels

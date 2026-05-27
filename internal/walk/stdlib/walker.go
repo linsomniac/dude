@@ -149,12 +149,16 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 			}
 			kind := classifyKind(fi)
 			if kind == model.KindDir {
-				dev, ino, _, blocks, _ := statInfo(fi)
+				dev, ino, _, rawBlocks, _ := statInfo(fi)
 				pending = append(pending, model.DirJob{
-					Path:    childPath,
-					Dev:     dev,
-					Ino:     ino,
-					Blocks:  blocks,
+					Path: childPath,
+					Dev:  dev,
+					Ino:  ino,
+					// SPEC § 6.3 / types.go: Blocks is disk-mode BYTES,
+					// not raw st_blocks sectors. Convert here so both
+					// root-derived (CLI pre-stat) and walker-derived
+					// (subdir pre-stat) DirJobs carry the same unit.
+					Blocks:  rawBlocks * 512,
 					Size:    fi.Size(),
 					Depth:   job.Depth + 1,
 					RootIdx: job.RootIdx,
@@ -224,8 +228,10 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 	}
 
 	// Step 6: push pending subdir jobs (AddInFlight before Push so the
-	// in-flight invariant holds during the child's transit).
-	w.pushSubdirs(coord, job, pending)
+	// in-flight invariant holds during the child's transit). SPEC § 6.2:
+	// "If ctx cancels between the emit-block and the push loop, the
+	// parent's batch is delivered ... and no children are scheduled."
+	w.pushSubdirs(walkCtx, coord, job, pending)
 }
 
 // handleOpenErr handles the step-1 open-time error path. For root jobs, any
@@ -246,6 +252,14 @@ func (w *Walker) handleOpenErr(walkCtx context.Context, coord *coordinator, sink
 	var (
 		errs       model.ErrCounts
 		unreadable bool
+		// SPEC § 6.2 step 1: EACCES preserves pre-stat'd self-bytes — the
+		// dir is openable in principle, just refused permission, so the
+		// row appears with its own size. ENOENT means the dir vanished
+		// between the parent's enumeration and our open: emit a 0-byte
+		// row (matches the "the row may still appear in output as a
+		// 0-byte line" wording). Other I/O errors fall in the same bucket
+		// — pre-stat data may be stale, so don't propagate it.
+		selfBytes  int64
 		isPermDeny = isPermDenied(openErr)
 		isNotExist = errors.Is(openErr, syscall.ENOENT) || errors.Is(openErr, fs.ErrNotExist)
 	)
@@ -253,6 +267,7 @@ func (w *Walker) handleOpenErr(walkCtx context.Context, coord *coordinator, sink
 	case isPermDeny:
 		errs.PermDenied++
 		unreadable = true
+		selfBytes = dirBytes(job.Blocks, opts.ApparentSize)
 		if w.perm != nil {
 			w.perm(job.Path)
 		}
@@ -266,7 +281,7 @@ func (w *Walker) handleOpenErr(walkCtx context.Context, coord *coordinator, sink
 		DirPath:       job.Path,
 		DirDev:        job.Dev,
 		DirIno:        job.Ino,
-		DirBytes:      dirBytes(job.Blocks, opts.ApparentSize),
+		DirBytes:      selfBytes,
 		Depth:         job.Depth,
 		RootIdx:       job.RootIdx,
 		Entries:       nil,
@@ -318,7 +333,7 @@ func (w *Walker) handleReaddirErr(walkCtx context.Context, coord *coordinator, s
 	if !w.sendBatch(walkCtx, sink, batch) {
 		return
 	}
-	w.pushSubdirs(coord, job, pending)
+	w.pushSubdirs(walkCtx, coord, job, pending)
 }
 
 func (w *Walker) classifyMetadataErr(path string, err error, errs *model.ErrCounts) {
@@ -335,8 +350,14 @@ func (w *Walker) classifyMetadataErr(path string, err error, errs *model.ErrCoun
 	}
 }
 
-func (w *Walker) pushSubdirs(coord *coordinator, parent model.DirJob, pending []model.DirJob) {
+func (w *Walker) pushSubdirs(walkCtx context.Context, coord *coordinator, parent model.DirJob, pending []model.DirJob) {
 	if len(pending) == 0 {
+		return
+	}
+	// Check ctx before doing any work — SPEC § 6.2: "If ctx cancels
+	// between the emit-block and the push loop ... no children are
+	// scheduled."
+	if walkCtx.Err() != nil {
 		return
 	}
 	// Build the child ancestors snapshot exactly once per parent: parent's
@@ -347,6 +368,11 @@ func (w *Walker) pushSubdirs(coord *coordinator, parent model.DirJob, pending []
 	childAncestors = append(childAncestors, model.DevIno{Dev: parent.Dev, Ino: parent.Ino})
 
 	for _, c := range pending {
+		// Recheck per-iteration so a wide fanout doesn't add O(fanout)
+		// latency to cancel response.
+		if walkCtx.Err() != nil {
+			return
+		}
 		c.Ancestors = childAncestors // immutable; siblings share read-only
 		coord.AddInFlight(1)
 		coord.Push(c)
@@ -415,13 +441,15 @@ func entryBytes(kind model.EntryKind, fi fs.FileInfo, blocks int64, apparent boo
 	}
 }
 
-// dirBytes computes the directory's own self-bytes in the configured mode
-// (SPEC § 3.1: disk = st_blocks*512; apparent = 0).
-func dirBytes(blocks int64, apparent bool) int64 {
+// dirBytes returns the directory's own self-bytes in the configured mode
+// (SPEC § 3.1). jobBlocks is already in BYTES (DirJob.Blocks /
+// RootSpec.Blocks contract, types.go) — disk mode returns it as-is and
+// apparent mode collapses to 0 (matches `du --apparent-size` on dirs).
+func dirBytes(jobBlocks int64, apparent bool) int64 {
 	if apparent {
 		return 0
 	}
-	return blocks * 512
+	return jobBlocks
 }
 
 func isPermDenied(err error) bool {
