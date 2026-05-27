@@ -105,7 +105,9 @@ func TestSmallFlatTree(t *testing.T) {
 	}
 }
 
-// TestHardlinkAcrossDirs: lex-min attribution matches the oracle.
+// TestHardlinkAcrossDirs: lex-min attribution matches the oracle. Asserts
+// per-section AND per-direct-child-row Bytes/OwnBytes/Files agree with
+// Oracle.Predict in both disk and apparent modes.
 func TestHardlinkAcrossDirs(t *testing.T) {
 	spec := testfix.NewHardlinkAcrossDirs()
 	built := spec.Build(t)
@@ -119,6 +121,43 @@ func TestHardlinkAcrossDirs(t *testing.T) {
 		}
 		if result.Totals.Files != pred.Totals.Files {
 			t.Errorf("mode=%v Totals.Files: actual=%d predicted=%d", mode, result.Totals.Files, pred.Totals.Files)
+		}
+		// Per-section: Bytes, OwnBytes, Files.
+		s := pred.Sections[0]
+		r := result.Roots[0]
+		if r.Node.Bytes != s.Bytes {
+			t.Errorf("mode=%v section.Bytes: actual=%d predicted=%d", mode, r.Node.Bytes, s.Bytes)
+		}
+		if r.Node.OwnBytes != s.OwnBytes {
+			t.Errorf("mode=%v section.OwnBytes: actual=%d predicted=%d", mode, r.Node.OwnBytes, s.OwnBytes)
+		}
+		if r.Node.Files != s.Files {
+			t.Errorf("mode=%v section.Files: actual=%d predicted=%d", mode, r.Node.Files, s.Files)
+		}
+		// Per-child-row: Bytes + OwnBytes + Files agree. Walk r.Node.Children
+		// and match to predicted Rows by path.
+		actualByPath := make(map[string]*model.DirNode, len(r.Node.Children))
+		for _, c := range r.Node.Children {
+			actualByPath[c.Path] = c
+		}
+		for _, row := range s.Rows {
+			if row.Kind != testfix.KindDir {
+				continue
+			}
+			c := actualByPath[row.Path]
+			if c == nil {
+				t.Errorf("mode=%v: predicted child %s missing from actual", mode, row.Path)
+				continue
+			}
+			if c.Bytes != row.Bytes {
+				t.Errorf("mode=%v %s: Bytes actual=%d predicted=%d", mode, row.Path, c.Bytes, row.Bytes)
+			}
+			if c.OwnBytes != row.OwnBytes {
+				t.Errorf("mode=%v %s: OwnBytes actual=%d predicted=%d", mode, row.Path, c.OwnBytes, row.OwnBytes)
+			}
+			if c.Files != row.Files {
+				t.Errorf("mode=%v %s: Files actual=%d predicted=%d", mode, row.Path, c.Files, row.Files)
+			}
 		}
 	}
 }

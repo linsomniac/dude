@@ -488,18 +488,41 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 	for i, oc := range opCtxs {
 		ss := sectionStats[i]
 
+		var (
+			sectionBytes    int64
+			sectionOwnBytes int64
+			sectionFiles    int64
+		)
+		if oc.Kind == KindDir {
+			sectionBytes, sectionFiles = rollupSubtree(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
+			sectionOwnBytes = dirOwnBytes(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
+		} else {
+			// Non-dir operand: a single LeafResult. The leaf's Bytes
+			// equals the section's Bytes and OwnBytes; section.Files
+			// is 1 if this operand owns the leaf-inode, 0 otherwise.
+			if l, ok := o.leaves[oc.Path]; ok {
+				di := devIno{l.Dev, l.Ino}
+				owner := leafInodeOwners[di]
+				if owner.opIdx == i && owner.path == oc.Path {
+					b := leafBytesOf(l, mode)
+					sectionBytes = b
+					sectionOwnBytes = b
+					sectionFiles = 1
+				}
+			}
+		}
+
 		// Find children: for dir operand, direct-child dirs that the
 		// reducer would render (any dir whose parent == operand path).
 		var childDirs []ExpectedRow
 		if oc.Kind == KindDir {
 			for dpath := range o.dirs {
 				if filepath.Dir(dpath) == oc.Path && dpath != oc.Path {
-					// Compute child's rolled-up bytes (its subtree's
-					// total attributable to THIS operand).
 					childBytes, childFiles := rollupSubtree(o, dpath, i, dirInodeOwners, leafInodeOwners, mode)
+					childOwn := dirOwnBytes(o, dpath, i, dirInodeOwners, leafInodeOwners, mode)
 					childDirs = append(childDirs, ExpectedRow{
 						Path: dpath, Kind: KindDir,
-						Bytes: childBytes, Files: childFiles,
+						Bytes: childBytes, Files: childFiles, OwnBytes: childOwn,
 					})
 				}
 			}
@@ -543,9 +566,9 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 			Operand:      oc.Operand,
 			Path:         oc.Path,
 			Kind:         oc.Kind,
-			Bytes:        ss.OwnBytes, // populated above as section rollup
-			Files:        ss.OwnFiles,
-			OwnBytes:     ss.OwnBytes, // for non-dir operands, owner OwnBytes == Bytes
+			Bytes:        sectionBytes,
+			Files:        sectionFiles,
+			OwnBytes:     sectionOwnBytes,
 			AttributedTo: attributedTo,
 			Rows:         rows,
 		}
@@ -559,6 +582,32 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 			Dirs:  totalDirs,
 		},
 	}
+}
+
+// dirOwnBytes returns the OwnBytes for one DirNode: self-bytes (if this
+// operand owns the dir-inode) + bytes from direct-child leaves this operand
+// owns. Does NOT descend into subdirectories — that's rollupSubtree's job.
+// Mirrors what reducer's Phase B writes into DirNode.OwnBytes.
+func dirOwnBytes(o *Oracle, path string, opIdx int, dirOwners map[devIno]sighting, leafOwners map[devIno]sighting, mode Mode) int64 {
+	d, ok := o.dirs[path]
+	if !ok {
+		return 0
+	}
+	di := devIno{d.Dev, d.Ino}
+	var bytes int64
+	if owner := dirOwners[di]; owner.opIdx == opIdx && owner.path == path {
+		bytes += dirSelfBytesOf(d, mode)
+	}
+	for lp, l := range o.leaves {
+		if filepath.Dir(lp) != path {
+			continue
+		}
+		ldi := devIno{l.Dev, l.Ino}
+		if owner := leafOwners[ldi]; owner.opIdx == opIdx && owner.path == lp {
+			bytes += leafBytesOf(l, mode)
+		}
+	}
+	return bytes
 }
 
 // rollupSubtree computes the rolled-up (Bytes, Files) for `path` and all
