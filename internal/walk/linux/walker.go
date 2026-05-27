@@ -60,6 +60,23 @@ func (w *Walker) SetCycleReporter(cycle func(path string))              { w.cycl
 
 // WalkRoot drains a single root operand into the sink. SPEC § 6.2 / § 6.3.
 func (w *Walker) WalkRoot(ctx context.Context, opts model.WalkOptions, root model.RootSpec, sink chan<- model.ReducerInput) error {
+	// Probe for statx(2) availability before scheduling any work. On
+	// pre-4.11 kernels or under syscall filtering (seccomp), statx
+	// returns ENOSYS. Without this probe the walker would treat every
+	// entry as a per-entry Other error and return a "successful" walk
+	// with zero totals — a silent correctness regression. Fail fast
+	// with a descriptive error so the CLI can surface it.
+	//
+	// AIDEV-NOTE: ENOSYS is the only error we treat as fatal here.
+	// EPERM is overloaded (could be syscall filter OR filesystem
+	// permission), so we let the per-entry path handle it normally.
+	// The probe uses mask=0 (we don't care about the data) on a path
+	// the kernel always knows about (AT_FDCWD + "/").
+	var probe unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, "/", 0, 0, &probe); errors.Is(err, unix.ENOSYS) {
+		return fmt.Errorf("statx(2) not supported by this kernel; use --walker=stdlib: %w", err)
+	}
+
 	walkCtx, walkCancel := context.WithCancel(ctx)
 	defer walkCancel()
 
@@ -137,7 +154,7 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, c *
 	isRoot := job.Depth == 0
 
 	// Step 1: open the directory.
-	dirfd, err := unix.Open(job.Path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dirfd, err := openDirEINTR(walkCtx, job.Path)
 	if err != nil {
 		w.handleOpenErr(walkCtx, c, sink, opts, job, isRoot, err)
 		return
@@ -157,7 +174,7 @@ streamLoop:
 		if walkCtx.Err() != nil {
 			return // cancellation: stop the loop without emitting
 		}
-		n, gerr := readDirents(dirfd, getdentsBuf)
+		n, gerr := readDirents(walkCtx, dirfd, getdentsBuf)
 		if n > 0 {
 			cancelled := false
 			_, perr := parseDirents(getdentsBuf, n, func(d dirent) bool {
@@ -225,12 +242,17 @@ streamLoop:
 // during a flush).
 func (w *Walker) processDirent(walkCtx context.Context, opts model.WalkOptions, sink chan<- model.ReducerInput, job model.DirJob, rootDev uint64, dirfd int, sxBuf *unix.Statx_t, d dirent, working *[]model.Entry, pending *[]model.DirJob, runningErrs *model.ErrCounts) bool {
 	name := string(d.Name)
-	childPath := filepath.Join(job.Path, name)
+
+	// AIDEV-NOTE: childPath (filepath.Join(job.Path, name)) is built
+	// LAZILY — only at error sites, the -L diagnostic paths, and the
+	// dir-queue site. The leaf hot path (regular file -> buildEntry ->
+	// accumulate) never builds it. Stat goes through (dirfd, name) so
+	// no full path is needed for the syscall itself.
 
 	// Step 3: statx the entry (no-follow by default; under -L the
 	// symlink branch below does a second follow-call).
 	if err := statAt(dirfd, name, false, sxBuf); err != nil {
-		w.classifyMetadataErr(childPath, err, runningErrs)
+		w.classifyMetadataErr(filepath.Join(job.Path, name), err, runningErrs)
 		return false
 	}
 	fi := statxFileInfo{sx: sxBuf, name: name}
@@ -257,6 +279,7 @@ func (w *Walker) processDirent(walkCtx context.Context, opts model.WalkOptions, 
 		// Second statx, this time following the symlink. Reuses the
 		// same sxBuf — the no-follow result is no longer needed.
 		if err := statAt(dirfd, name, true, sxBuf); err != nil {
+			childPath := filepath.Join(job.Path, name)
 			switch {
 			case isPermDenied(err):
 				if w.perm != nil {
@@ -286,6 +309,7 @@ func (w *Walker) processDirent(walkCtx context.Context, opts model.WalkOptions, 
 		if opts.FollowSymlinks && opts.OneFS && dev != rootDev {
 			return false
 		}
+		childPath := filepath.Join(job.Path, name)
 		// -L cycle check: resolved (dev, ino) must not match any
 		// ancestor or the current job's own (PHASE_2.md § 4.2.3 step
 		// 6.1).
@@ -315,7 +339,8 @@ func (w *Walker) processDirent(walkCtx context.Context, opts model.WalkOptions, 
 		return false
 	}
 
-	// Non-directory entry: build Entry and accumulate.
+	// Non-directory entry: build Entry and accumulate. childPath is
+	// intentionally NOT built — it's not needed for the leaf row.
 	entry := buildEntry(name, fi, kind, opts.ApparentSize, sxBuf)
 	*working = append(*working, entry)
 
@@ -595,6 +620,23 @@ func isCycle(job model.DirJob, dev, ino uint64) bool {
 		}
 	}
 	return false
+}
+
+// openDirEINTR wraps unix.Open for a directory path with EINTR retry +
+// walkCtx-aware bailout. Stdlib's os.Open retries EINTR transparently;
+// raw unix.Open does not. After a SIGINT, we must check walkCtx
+// between retries so cancellation isn't masked by repeated EINTRs.
+func openDirEINTR(walkCtx context.Context, path string) (int, error) {
+	for {
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if errors.Is(err, unix.EINTR) {
+			if walkCtx.Err() != nil {
+				return 0, walkCtx.Err()
+			}
+			continue
+		}
+		return fd, err
+	}
 }
 
 // Compile-time assertion that *Walker satisfies walk.Walker — without

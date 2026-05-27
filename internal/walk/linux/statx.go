@@ -64,10 +64,20 @@ func statAt(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 	if follow {
 		flags = statxFlagsFollow
 	}
-	if err := unix.Statx(dirfd, name, flags, int(statxMask), out); err != nil {
-		return err
+	// EINTR retry: stdlib's os.Lstat/os.Stat retry EINTR transparently
+	// via runtime/internal/syscall; raw unix.Statx does not. Stay in
+	// lockstep with stdlib so a signal mid-walk doesn't turn an entry
+	// into a spurious Other counted in the footer.
+	for {
+		err := unix.Statx(dirfd, name, flags, int(statxMask), out)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		return validateStatxMask(out)
 	}
-	return validateStatxMask(out)
 }
 
 // validateStatxMask returns errStatxIncomplete if any field in
@@ -115,9 +125,17 @@ type statxSys struct {
 }
 
 // statxMode reconstructs fs.FileMode from statx's stx_mode (POSIX type bits
-// in the high nibble). Logic mirrors os/stat_linux.go's fillFromStat —
-// we keep this in lockstep so classifyKind in the stdlib walker and ours
+// in the high nibble). Logic mirrors os/stat_linux.go's fillFileStatFromSys
+// — we keep this in lockstep so classifyKind in the stdlib walker and ours
 // return identical EntryKind values for the same inode.
+//
+// AIDEV-NOTE: unknown S_IFMT bits map to NO mode-type bit (matching
+// stdlib). An earlier draft set fs.ModeIrregular in the default case;
+// that diverged from os.Lstat, which leaves no type bit. The divergence
+// would have made classifyKind return KindSpecial for exotic modes
+// instead of KindFile — only matters on filesystems exposing
+// non-standard S_IFMT values, but the conformance contract demands
+// lockstep.
 func statxMode(sx *unix.Statx_t) fs.FileMode {
 	m := fs.FileMode(sx.Mode) & 0o777
 	switch uint32(sx.Mode) & syscall.S_IFMT {
@@ -135,8 +153,6 @@ func statxMode(sx *unix.Statx_t) fs.FileMode {
 		m |= fs.ModeSocket
 	case syscall.S_IFREG:
 		// regular file — no mode bit beyond perms
-	default:
-		m |= fs.ModeIrregular
 	}
 	if sx.Mode&syscall.S_ISUID != 0 {
 		m |= fs.ModeSetuid

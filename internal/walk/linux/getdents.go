@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -141,13 +142,21 @@ func isDotOrDotDot(name []byte) bool {
 
 // readDirents wraps unix.Getdents with EINTR retry. On EOF (Getdents
 // returns 0), returns (0, io.EOF). Other errors propagate unchanged.
-func readDirents(fd int, buf []byte) (int, error) {
+//
+// The walkCtx parameter lets us bail out on cancellation BETWEEN EINTR
+// retries — otherwise a SIGINT followed by another EINTR would loop us
+// back into the blocking syscall instead of returning to the worker's
+// context check (PHASE_4.md codex M2 finding 2).
+func readDirents(walkCtx context.Context, fd int, buf []byte) (int, error) {
 	for {
 		n, err := unix.Getdents(fd, buf)
 		if err == nil && n == 0 {
 			return 0, io.EOF
 		}
 		if errors.Is(err, unix.EINTR) {
+			if walkCtx.Err() != nil {
+				return 0, walkCtx.Err()
+			}
 			continue
 		}
 		return n, err

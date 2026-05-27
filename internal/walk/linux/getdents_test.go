@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -256,7 +257,7 @@ func TestReadDirentsLiveDir(t *testing.T) {
 	defer unix.Close(fd)
 
 	buf := make([]byte, getdentsBufSize)
-	n, err := readDirents(fd, buf)
+	n, err := readDirents(context.Background(), fd, buf)
 	if err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("readDirents: %v", err)
 	}
