@@ -1341,14 +1341,65 @@ func TestWalkerFlagInvalid(t *testing.T) {
 	if code != 1 {
 		t.Errorf("exit=%d; want 1", code)
 	}
-	// PHASE_4.md § 4.8 documents the exact error text. Assert both the
-	// invalid-value prefix and the (want: auto|linux|stdlib) suffix.
+	// PHASE_4.md § 4.8 / PHASE_5.md § 4.14 documents the exact error
+	// text. Phase 5 extends the suffix to include "|uring".
 	stderrStr := stderr.String()
 	if !strings.Contains(stderrStr, `invalid --walker="foo"`) {
 		t.Errorf("stderr missing invalid-walker prefix; got: %q", stderrStr)
 	}
-	if !strings.Contains(stderrStr, "(want: auto|linux|stdlib)") {
-		t.Errorf("stderr missing (want: auto|linux|stdlib) suffix; got: %q", stderrStr)
+	if !strings.Contains(stderrStr, "(want: auto|linux|stdlib|uring)") {
+		t.Errorf("stderr missing (want: auto|linux|stdlib|uring) suffix; got: %q", stderrStr)
+	}
+}
+
+// TestIoUringFlagParses: --io-uring registers and parses as a boolean.
+// The flag value itself just sets rootOpts.ioUring; resolveWalker
+// uses it. We don't exercise the full walk path here (covered by the
+// e2e tests in M5 + the resolve_walker_test.go unit tests).
+func TestIoUringFlagParses(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	args := []string{"--io-uring", dir}
+	var stdout, stderr bytes.Buffer
+	// We expect either exit 0 (linux+uring build), or exit 1 with the
+	// "rebuild with -tags=uring" or "only available on linux" error
+	// (other builds). Both confirm the flag was parsed and routed.
+	code := execute(args, outputs{stdout: &stdout, stderr: &stderr})
+	if !rootOpts.ioUring {
+		t.Errorf("rootOpts.ioUring = false; want true after --io-uring")
+	}
+	stderrStr := stderr.String()
+	switch code {
+	case 0:
+		// linux+uring build: succeeded. Confirm by ioUring=true.
+	case 1:
+		// Either non-linux ("only available on linux") or no-tag
+		// build ("rebuild with -tags=uring"). Both are valid
+		// outcomes for this test — what we're verifying is that the
+		// flag REGISTERED, not the platform plumbing.
+		if !strings.Contains(stderrStr, "only available on linux") &&
+			!strings.Contains(stderrStr, "rebuild with -tags=uring") {
+			t.Errorf("exit=1 but stderr doesn't carry the documented error: %q", stderrStr)
+		}
+	default:
+		t.Errorf("exit=%d; want 0 or 1. stderr=%q", code, stderrStr)
+	}
+}
+
+// TestIoUringIncoherentWithStdlib: --walker=stdlib --io-uring exits
+// 1 at validation time with the documented error.
+func TestIoUringIncoherentWithStdlib(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	args := []string{"--walker=stdlib", "--io-uring", dir}
+	var stdout, stderr bytes.Buffer
+	code := execute(args, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Errorf("exit=%d; want 1", code)
+	}
+	stderrStr := stderr.String()
+	if !strings.Contains(stderrStr, "--io-uring requires the linux/uring walker, not --walker=stdlib") {
+		t.Errorf("stderr missing incoherent-combo error; got: %q", stderrStr)
 	}
 }
 

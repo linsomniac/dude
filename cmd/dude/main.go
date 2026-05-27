@@ -52,6 +52,7 @@ type runOpts struct {
 	depth          int
 	histo          []string
 	walker         string
+	ioUring        bool
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -147,7 +148,8 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVar(&rootOpts.tree, "tree", false, "Tree output (indented hierarchy)")
 	rootCmd.Flags().IntVar(&rootOpts.depth, "depth", 3, "Max depth for tree output (default 3)")
 	rootCmd.Flags().StringSliceVar(&rootOpts.histo, "histo", nil, "Append histogram block: size,ext,tree,all (repeatable)")
-	rootCmd.Flags().StringVar(&rootOpts.walker, "walker", "auto", "Walker implementation: auto|linux|stdlib")
+	rootCmd.Flags().StringVar(&rootOpts.walker, "walker", "auto", "Walker implementation: auto|linux|stdlib|uring")
+	rootCmd.Flags().BoolVar(&rootOpts.ioUring, "io-uring", false, "Use io_uring batched statx backend (Linux only; requires -tags=uring build)")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -188,8 +190,10 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 		_, _ = fmt.Fprintln(out.stderr, err.Error())
 		return &exitCodeError{code: 1, err: err}
 	}
-	// PHASE_4.md § 4.8: --walker validation + resolution.
-	resolvedWalker, err := resolveWalker(rootOpts.walker)
+	// PHASE_4.md § 4.8 / PHASE_5.md § 4.14: --walker + --io-uring
+	// validation + resolution. resolveWalker returns the concrete
+	// walker name ("linux", "stdlib", or "uring").
+	resolvedWalker, err := resolveWalker(rootOpts.walker, rootOpts.ioUring)
 	if err != nil {
 		_, _ = fmt.Fprintln(out.stderr, err.Error())
 		return &exitCodeError{code: 1, err: err}
@@ -313,8 +317,9 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 	}()
 
 	// Step 8: per-operand dispatch.
-	// PHASE_4.md § 4.8: select the walker implementation based on the
-	// already-validated resolvedWalker (always "linux" or "stdlib").
+	// PHASE_4.md § 4.8 / PHASE_5.md § 4.14: select the walker
+	// implementation based on the already-validated resolvedWalker
+	// ("linux", "stdlib", or "uring").
 	var walker walk.Walker
 	switch resolvedWalker {
 	case "linux":
@@ -323,8 +328,7 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 			// --walker=linux on non-linux at flag-validation time.
 			// Defensive check in case a future refactor bypasses
 			// validation. Close sink + wait for reducer so the
-			// reducer goroutine drains before we exit (otherwise
-			// it'd block forever on the still-open sink).
+			// reducer goroutine drains before we exit.
 			err := fmt.Errorf("--walker=linux is not built into this binary")
 			close(sink)
 			<-reducerDone
@@ -335,6 +339,22 @@ func runDude(cmd *cobra.Command, args []string, out outputs) error {
 			return &exitCodeError{code: 1, err: err}
 		}
 		walker = newLinuxWalker()
+	case "uring":
+		if !uringWalkerAvailable() {
+			// Unreachable — resolveWalker rejects --walker=uring /
+			// --io-uring on non-uring builds at flag-validation
+			// time. Same defensive sink-close + reducer-drain
+			// ritual as the linux branch.
+			err := fmt.Errorf("--walker=uring (and --io-uring) is not built into this binary")
+			close(sink)
+			<-reducerDone
+			if prog != nil {
+				prog.Stop()
+			}
+			cw.Errf("%s", err.Error())
+			return &exitCodeError{code: 1, err: err}
+		}
+		walker = newUringWalker()
 	case "stdlib":
 		walker = stdlib.NewWalker()
 	default:
@@ -522,16 +542,37 @@ func parseHistoSet(values []string) (*histo.Set, error) {
 	return set, nil
 }
 
-// resolveWalker validates the --walker flag and returns the concrete
-// walker name ("linux" or "stdlib") that the dispatch will use. "auto"
-// resolves to "linux" on linux and "stdlib" elsewhere. "linux" on a
-// non-linux build is rejected with a descriptive error so the CLI
-// surfaces it at flag-validation time (PHASE_4.md § 4.8).
-func resolveWalker(name string) (string, error) {
+// resolveWalker validates the --walker flag and the --io-uring opt-in,
+// returning the concrete walker name ("linux", "stdlib", or "uring").
+//
+// PHASE_4.md § 4.8: "auto" resolves to "linux" on linux and "stdlib"
+// elsewhere. "linux" on a non-linux build is rejected with a
+// descriptive error.
+//
+// PHASE_5.md § 4.14:
+//   - --io-uring is a boolean opt-in. When true, normalize
+//     --walker={auto, linux, uring} → "uring" (the canonical walker
+//     name). --walker=stdlib --io-uring is rejected.
+//   - "uring" requires linux GOOS AND the uring build tag. Without
+//     either, exit 1 with a descriptive error at flag-validation time.
+//   - "auto" does NOT pick "uring" by default — uring is opt-in only.
+//     Operators must pass --io-uring or --walker=uring explicitly.
+func resolveWalker(name string, ioUring bool) (string, error) {
+	if ioUring {
+		switch name {
+		case "auto", "linux", "uring":
+			name = "uring" // unify to the canonical walker name
+		case "stdlib":
+			return "", fmt.Errorf("--io-uring requires the linux/uring walker, not --walker=stdlib")
+		default:
+			// Fall through to the default invalid-walker branch
+			// below, which carries the right error message.
+		}
+	}
 	switch name {
 	case "auto":
 		if runtime.GOOS == "linux" {
-			return "linux", nil
+			return "linux", nil // auto does NOT pick uring; opt-in only
 		}
 		return "stdlib", nil
 	case "linux":
@@ -539,10 +580,18 @@ func resolveWalker(name string) (string, error) {
 			return "", fmt.Errorf("--walker=linux is only available on linux (this binary was built for %s)", runtime.GOOS)
 		}
 		return "linux", nil
+	case "uring":
+		if runtime.GOOS != "linux" {
+			return "", fmt.Errorf("--walker=uring (and --io-uring) is only available on linux (this binary was built for %s)", runtime.GOOS)
+		}
+		if !uringWalkerAvailable() {
+			return "", fmt.Errorf("--walker=uring (and --io-uring) require the uring backend; rebuild with -tags=uring")
+		}
+		return "uring", nil
 	case "stdlib":
 		return "stdlib", nil
 	default:
-		return "", fmt.Errorf("invalid --walker=%q (want: auto|linux|stdlib)", name)
+		return "", fmt.Errorf("invalid --walker=%q (want: auto|linux|stdlib|uring)", name)
 	}
 }
 

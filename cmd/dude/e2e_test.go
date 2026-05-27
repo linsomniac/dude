@@ -1286,7 +1286,7 @@ func TestE2E_WalkerInvalidExits1(t *testing.T) {
 	if !strings.Contains(stderr, `invalid --walker="foo"`) {
 		t.Errorf("stderr missing invalid-walker error; got: %q", stderr)
 	}
-	if !strings.Contains(stderr, "(want: auto|linux|stdlib)") {
+	if !strings.Contains(stderr, "(want: auto|linux|stdlib|uring)") {
 		t.Errorf("stderr missing (want: ...) suffix; got: %q", stderr)
 	}
 }
