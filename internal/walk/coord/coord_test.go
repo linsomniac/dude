@@ -1,4 +1,4 @@
-package stdlib
+package coord
 
 import (
 	"context"
@@ -15,14 +15,14 @@ import (
 	"github.com/jafo/dude/internal/model"
 )
 
-// TestCoordinatorEmptyQuiescence: a coordinator with no work added closes
+// TestCoordinatorEmptyQuiescence: a Coordinator with no work added closes
 // itself out via Done() and Pop returns (_, false) without blocking forever.
 func TestCoordinatorEmptyQuiescence(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	coord := newCoordinator(ctx, 4)
+	coord := New(ctx, 4)
 	coord.AddInFlight(1)
 	// Simulate immediate completion of the lone "root" job: emit nothing,
 	// no children pushed.
@@ -32,7 +32,7 @@ func TestCoordinatorEmptyQuiescence(t *testing.T) {
 	if _, ok := coord.Pop(); ok {
 		t.Fatal("Pop returned ok=true on closed empty queue")
 	}
-	if !coord.isClosed() {
+	if !coord.IsClosed() {
 		t.Fatal("queue should be closed after Done dropped inflight to 0")
 	}
 }
@@ -43,7 +43,7 @@ func TestCoordinatorSingleJob(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	coord := newCoordinator(ctx, 1)
+	coord := New(ctx, 1)
 	want := model.DirJob{Path: "/x", RootIdx: 0}
 	coord.AddInFlight(1)
 	coord.Push(want)
@@ -65,7 +65,7 @@ func TestCoordinatorSingleJob(t *testing.T) {
 
 // TestCoordinatorRandomizedSchedule simulates a randomized produce/consume
 // pattern that mirrors the walker: each "processed" job may push between 0
-// and 4 children. The coordinator must terminate (no deadlock), and all
+// and 4 children. The Coordinator must terminate (no deadlock), and all
 // pushed jobs must be popped exactly once.
 func TestCoordinatorRandomizedSchedule(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -80,7 +80,7 @@ func TestCoordinatorRandomizedSchedule(t *testing.T) {
 	r := rand.New(rand.NewSource(seed)) //nolint:gosec // deterministic test seed
 	rmu := sync.Mutex{}
 
-	coord := newCoordinator(ctx, nWorkers)
+	coord := New(ctx, nWorkers)
 
 	var (
 		pushed atomic.Int64
@@ -126,7 +126,7 @@ func TestCoordinatorRandomizedSchedule(t *testing.T) {
 		}()
 	}
 
-	// Wait for workers to drain. The coordinator should naturally close
+	// Wait for workers to drain. The Coordinator should naturally close
 	// itself when inflight hits 0.
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -134,16 +134,16 @@ func TestCoordinatorRandomizedSchedule(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("workers did not drain in 5s; pushed=%d popped=%d inflight=%d closed=%v",
-			pushed.Load(), popped.Load(), coord.inFlight(), coord.isClosed())
+			pushed.Load(), popped.Load(), coord.InFlight(), coord.IsClosed())
 	}
 
 	if got, want := popped.Load(), pushed.Load(); got != want {
 		t.Fatalf("popped=%d want pushed=%d", got, want)
 	}
-	if !coord.isClosed() {
+	if !coord.IsClosed() {
 		t.Fatalf("queue should be closed after natural quiescence")
 	}
-	if got := coord.inFlight(); got != 0 {
+	if got := coord.InFlight(); got != 0 {
 		t.Fatalf("inflight should be 0 after quiescence; got %d", got)
 	}
 }
@@ -155,7 +155,7 @@ func TestCoordinatorCancelMidPush(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx, cancel := context.WithCancel(context.Background())
 
-	coord := newCoordinator(ctx, 4)
+	coord := New(ctx, 4)
 	coord.AddInFlight(100)
 	for i := 0; i < 100; i++ {
 		coord.Push(model.DirJob{Path: "/q"})
@@ -165,7 +165,7 @@ func TestCoordinatorCancelMidPush(t *testing.T) {
 	cancel()
 
 	deadline := time.After(2 * time.Second)
-	for !coord.isCancelled() {
+	for !coord.IsCancelled() {
 		select {
 		case <-deadline:
 			t.Fatal("watcher did not set cancelled=true in 2s")
@@ -190,13 +190,13 @@ func TestCoordinatorWatcherReapsOnCleanReturn(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background() // caller's ctx — never cancelled
 
-	// Simulate WalkRoot: derive walkCtx, build coordinator, do trivial
+	// Simulate WalkRoot: derive walkCtx, build Coordinator, do trivial
 	// work, defer walkCancel.
 	func() {
 		walkCtx, walkCancel := context.WithCancel(ctx)
 		defer walkCancel()
 
-		coord := newCoordinator(walkCtx, 1)
+		coord := New(walkCtx, 1)
 		coord.AddInFlight(1)
 		coord.Push(model.DirJob{Path: "/r"})
 		if _, ok := coord.Pop(); !ok {
@@ -216,12 +216,12 @@ func TestCoordinatorWatcherReapsOnCleanReturn(t *testing.T) {
 // case <-walkCtx.Done(): }` MUST drain in bounded time when ctx is
 // cancelled, even if the sink is full / has no reader. Without the
 // walkCtx.Done() branch a worker would block forever on a stalled-reducer
-// sink even after the coordinator's watcher sets cancelled = true.
+// sink even after the Coordinator's watcher sets cancelled = true.
 //
-// AIDEV-NOTE: This is a coordinator-test-file test for a walker-side
-// invariant per PHASE_1.md § 4.4. The fake workers below mirror the real
-// walker's sink-send select pattern so a regression in either the
-// coordinator's watcher OR the walker's send protocol surfaces here.
+// AIDEV-NOTE: This is a coord-test-file test for a walker-side invariant
+// per PHASE_1.md § 4.4. The fake workers below mirror the real walker's
+// sink-send select pattern so a regression in either the Coordinator's
+// watcher OR the walker's send protocol surfaces here.
 func TestCoordinatorFullSinkCancelBoundedDrain(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -229,7 +229,7 @@ func TestCoordinatorFullSinkCancelBoundedDrain(t *testing.T) {
 	walkCtx, walkCancel := context.WithCancel(ctx)
 	defer walkCancel()
 
-	coord := newCoordinator(walkCtx, 4)
+	coord := New(walkCtx, 4)
 
 	const nJobs = 16
 	coord.AddInFlight(nJobs)
@@ -276,7 +276,7 @@ func TestCoordinatorFullSinkCancelBoundedDrain(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("workers did not drain within 2s after cancel; inflight=%d cancelled=%v",
-			coord.inFlight(), coord.isCancelled())
+			coord.InFlight(), coord.IsCancelled())
 	}
 }
 
@@ -286,7 +286,7 @@ func TestCoordinatorRootError(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	coord := newCoordinator(ctx, 1)
+	coord := New(ctx, 1)
 	if err := coord.RootError(); err != nil {
 		t.Fatalf("RootError on fresh coord = %v; want nil", err)
 	}
@@ -307,7 +307,7 @@ func TestCoordinatorInFlightInvariantUnderLoad(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	coord := newCoordinator(ctx, 4)
+	coord := New(ctx, 4)
 
 	const N = 5000
 	coord.AddInFlight(N)
@@ -324,7 +324,7 @@ func TestCoordinatorInFlightInvariantUnderLoad(t *testing.T) {
 			case <-stopSample:
 				return
 			default:
-				q, f := coord.snapshot()
+				q, f := coord.Snapshot()
 				if int64(q) > f {
 					sampleErr.Store(struct {
 						q int64
@@ -358,7 +358,7 @@ func TestCoordinatorInFlightInvariantUnderLoad(t *testing.T) {
 	if v := sampleErr.Load(); v != nil {
 		t.Fatalf("invariant violated: queueLen > inflight at some point: %+v", v)
 	}
-	if got := coord.inFlight(); got != 0 {
+	if got := coord.InFlight(); got != 0 {
 		t.Fatalf("inflight = %d; want 0", got)
 	}
 }

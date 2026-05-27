@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/jafo/dude/internal/model"
+	"github.com/jafo/dude/internal/walk/coord"
 )
 
 // readDirBatchSize is the chunk size SPEC § 6.2 step 4 mandates: the working
@@ -90,9 +91,9 @@ func (w *Walker) WalkRoot(ctx context.Context, opts model.WalkOptions, root mode
 		workers = runtime.NumCPU()
 	}
 
-	coord := newCoordinator(walkCtx, workers)
-	coord.AddInFlight(1)
-	coord.Push(model.DirJob{
+	c := coord.New(walkCtx, workers)
+	c.AddInFlight(1)
+	c.Push(model.DirJob{
 		Path:      root.Path,
 		Dev:       root.Dev,
 		Ino:       root.Ino,
@@ -108,12 +109,12 @@ func (w *Walker) WalkRoot(ctx context.Context, opts model.WalkOptions, root mode
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			w.workerLoop(walkCtx, opts, coord, sink, root.Dev)
+			w.workerLoop(walkCtx, opts, c, sink, root.Dev)
 		}()
 	}
 	wg.Wait()
 
-	if err := coord.RootError(); err != nil {
+	if err := c.RootError(); err != nil {
 		return err
 	}
 	if err := walkCtx.Err(); err != nil {
@@ -125,14 +126,14 @@ func (w *Walker) WalkRoot(ctx context.Context, opts model.WalkOptions, root mode
 	return nil
 }
 
-func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, coord *coordinator, sink chan<- model.ReducerInput, rootDev uint64) {
+func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, c *coord.Coordinator, sink chan<- model.ReducerInput, rootDev uint64) {
 	for {
-		job, ok := coord.Pop()
+		job, ok := c.Pop()
 		if !ok {
 			return
 		}
-		w.processJob(walkCtx, opts, coord, sink, job, rootDev)
-		coord.Done()
+		w.processJob(walkCtx, opts, c, sink, job, rootDev)
+		c.Done()
 	}
 }
 
@@ -145,13 +146,13 @@ func (w *Walker) workerLoop(walkCtx context.Context, opts model.WalkOptions, coo
 // walkCtx.Done() so a stalled reducer + cancellation drains in bounded time
 // (PHASE_1.md § 4.4 sink-send protocol; tested by
 // TestCoordinatorFullSinkCancelBoundedDrain).
-func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coord *coordinator, sink chan<- model.ReducerInput, job model.DirJob, rootDev uint64) {
+func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, c *coord.Coordinator, sink chan<- model.ReducerInput, job model.DirJob, rootDev uint64) {
 	isRoot := job.Depth == 0
 
 	// Step 1: open the directory.
 	handle, err := w.src.Open(job.Path)
 	if err != nil {
-		w.handleOpenErr(walkCtx, coord, sink, opts, job, isRoot, err)
+		w.handleOpenErr(walkCtx, c, sink, opts, job, isRoot, err)
 		return
 	}
 	defer func() { _ = handle.Close() }()
@@ -304,7 +305,7 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 				break // step 5a success
 			}
 			// Step 5b/5c: mid-readdir error.
-			w.handleReaddirErr(walkCtx, coord, sink, opts, job, isRoot, readErr, working, pending, runningErrs)
+			w.handleReaddirErr(walkCtx, c, sink, opts, job, isRoot, readErr, working, pending, runningErrs)
 			return
 		}
 	}
@@ -331,7 +332,7 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 	// in-flight invariant holds during the child's transit). SPEC § 6.2:
 	// "If ctx cancels between the emit-block and the push loop, the
 	// parent's batch is delivered ... and no children are scheduled."
-	w.pushSubdirs(walkCtx, coord, job, pending)
+	w.pushSubdirs(walkCtx, c, job, pending)
 }
 
 // handleOpenErr handles the step-1 open-time error path. For root jobs, any
@@ -343,9 +344,9 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 // root-fatal errors propagate to the CLI via coord.SetRootError; non-root
 // errors emit a final DirBatch (with pre-stat'd self-bytes intact) so the
 // row survives.
-func (w *Walker) handleOpenErr(walkCtx context.Context, coord *coordinator, sink chan<- model.ReducerInput, opts model.WalkOptions, job model.DirJob, isRoot bool, openErr error) {
+func (w *Walker) handleOpenErr(walkCtx context.Context, c *coord.Coordinator, sink chan<- model.ReducerInput, opts model.WalkOptions, job model.DirJob, isRoot bool, openErr error) {
 	if isRoot {
-		coord.SetRootError(fmt.Errorf("open %q: %w", job.Path, openErr))
+		c.SetRootError(fmt.Errorf("open %q: %w", job.Path, openErr))
 		return
 	}
 
@@ -403,7 +404,7 @@ func (w *Walker) handleOpenErr(walkCtx context.Context, coord *coordinator, sink
 // (ENOENT / other I/O) error paths. Roots abort; non-roots emit the final
 // batch with the unflushed tail and the appropriate ErrCounts increment,
 // then push any subdirs already discovered.
-func (w *Walker) handleReaddirErr(walkCtx context.Context, coord *coordinator, sink chan<- model.ReducerInput, opts model.WalkOptions, job model.DirJob, isRoot bool, readErr error, working []model.Entry, pending []model.DirJob, runningErrs model.ErrCounts) {
+func (w *Walker) handleReaddirErr(walkCtx context.Context, c *coord.Coordinator, sink chan<- model.ReducerInput, opts model.WalkOptions, job model.DirJob, isRoot bool, readErr error, working []model.Entry, pending []model.DirJob, runningErrs model.ErrCounts) {
 	var unreadable bool
 	switch {
 	case isPermDenied(readErr):
@@ -425,7 +426,7 @@ func (w *Walker) handleReaddirErr(walkCtx context.Context, coord *coordinator, s
 	}
 
 	if isRoot {
-		coord.SetRootError(fmt.Errorf("readdir %q: %w", job.Path, readErr))
+		c.SetRootError(fmt.Errorf("readdir %q: %w", job.Path, readErr))
 		return
 	}
 
@@ -445,7 +446,7 @@ func (w *Walker) handleReaddirErr(walkCtx context.Context, coord *coordinator, s
 	if !w.sendBatch(walkCtx, sink, batch) {
 		return
 	}
-	w.pushSubdirs(walkCtx, coord, job, pending)
+	w.pushSubdirs(walkCtx, c, job, pending)
 }
 
 func (w *Walker) classifyMetadataErr(path string, err error, errs *model.ErrCounts) {
@@ -468,7 +469,7 @@ func (w *Walker) classifyMetadataErr(path string, err error, errs *model.ErrCoun
 	}
 }
 
-func (w *Walker) pushSubdirs(walkCtx context.Context, coord *coordinator, parent model.DirJob, pending []model.DirJob) {
+func (w *Walker) pushSubdirs(walkCtx context.Context, c *coord.Coordinator, parent model.DirJob, pending []model.DirJob) {
 	if len(pending) == 0 {
 		return
 	}
@@ -485,15 +486,15 @@ func (w *Walker) pushSubdirs(walkCtx context.Context, coord *coordinator, parent
 	childAncestors = append(childAncestors, parent.Ancestors...)
 	childAncestors = append(childAncestors, model.DevIno{Dev: parent.Dev, Ino: parent.Ino})
 
-	for _, c := range pending {
+	for _, child := range pending {
 		// Recheck per-iteration so a wide fanout doesn't add O(fanout)
 		// latency to cancel response.
 		if walkCtx.Err() != nil {
 			return
 		}
-		c.Ancestors = childAncestors // immutable; siblings share read-only
-		coord.AddInFlight(1)
-		coord.Push(c)
+		child.Ancestors = childAncestors // immutable; siblings share read-only
+		c.AddInFlight(1)
+		c.Push(child)
 	}
 }
 
