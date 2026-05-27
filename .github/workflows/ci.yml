@@ -1,0 +1,66 @@
+name: ci
+
+on:
+  push:            # every push, not only main, per SPEC.md § 11
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+          cache-dependency-path: go.sum
+      - name: gofmt -s check
+        run: |
+          out=$(gofmt -s -l .)
+          if [ -n "$out" ]; then
+            echo "::error::gofmt -s reports diffs:"
+            echo "$out"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: go mod tidy check
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+      - name: Build
+        run: go build -o dude ./cmd/dude
+      - name: --version smoke
+        run: ./dude --version | grep -E '^dude '
+      - name: Test
+        run: go test ./...
+      - name: Race
+        run: go test -race ./...
+      - name: LICENSE byte-check
+        run: |
+          expected=$(cat LICENSE.sha256)
+          actual=$(sha256sum LICENSE | awk '{print $1}')
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::LICENSE sha256 mismatch (expected $expected, got $actual)"
+            exit 1
+          fi
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.12.2
+          args: --timeout=5m
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+          cache-dependency-path: go.sum
+      - name: Build (smoke)
+        run: go build ./...

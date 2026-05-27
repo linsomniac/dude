@@ -1,0 +1,16 @@
+# Build outputs
+/dude
+*.test
+*.out
+
+# Editor / OS junk
+.DS_Store
+.idea/
+.vscode/
+
+# Coverage
+coverage.out
+coverage.html
+
+# Phase loop scratchpad
+.phase-loop-notes.md
