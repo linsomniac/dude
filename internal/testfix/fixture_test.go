@@ -500,6 +500,75 @@ func TestShallowOracleRoundTrip(t *testing.T) {
 	}
 }
 
+// TestCountLinksOracleRoundTrip: under -l, the oracle predicts every
+// sighting credited (no lex-attribution). Verifies against the reducer
+// for both HardlinkAcrossDirs (Worked Example 1, in-tree hardlinks) and
+// HardlinkAcrossRoots (cross-operand hardlinks).
+func TestCountLinksOracleRoundTrip(t *testing.T) {
+	scenarios := []struct {
+		name     string
+		spec     func() *testfix.Spec
+		operands func(root string) []string
+	}{
+		{"HardlinkAcrossDirs",
+			testfix.NewHardlinkAcrossDirs,
+			func(r string) []string { return []string{r} }},
+		{"HardlinkAcrossRoots",
+			testfix.NewHardlinkAcrossRoots,
+			func(r string) []string {
+				return []string{filepath.Join(r, "alpha"), filepath.Join(r, "beta")}
+			}},
+	}
+	for _, sc := range scenarios {
+		sc := sc
+		t.Run(sc.name, func(t *testing.T) {
+			built := sc.spec().Build(t)
+			ops := sc.operands(built.Root)
+			for _, base := range []testfix.Mode{testfix.ModeDisk, testfix.ModeApparent} {
+				base := base
+				modeName := "disk-l"
+				if base == testfix.ModeApparent {
+					modeName = "apparent-l"
+				}
+				t.Run(modeName, func(t *testing.T) {
+					mode := base.CountLinks()
+					pred := built.Oracle.Predict(ops, mode)
+					result := runDude(t, built.Root, ops,
+						model.WalkOptions{Workers: 1, ApparentSize: base == testfix.ModeApparent},
+						reduce.ReducerOptions{
+							RenderDepth:  1,
+							ApparentSize: base == testfix.ModeApparent,
+							CountLinks:   true,
+						})
+					if result.Totals.Bytes != pred.Totals.Bytes {
+						t.Errorf("Totals.Bytes: actual=%d predicted=%d", result.Totals.Bytes, pred.Totals.Bytes)
+					}
+					if result.Totals.Files != pred.Totals.Files {
+						t.Errorf("Totals.Files: actual=%d predicted=%d", result.Totals.Files, pred.Totals.Files)
+					}
+					// Per-section: assert each operand's rolled-up Bytes
+					// + Files match. Under -l, every sighting credits, so
+					// sections shouldn't be 0 even if they'd lose lex-attr
+					// in the default mode.
+					if len(result.Roots) != len(pred.Sections) {
+						t.Fatalf("Roots=%d Sections=%d", len(result.Roots), len(pred.Sections))
+					}
+					for i := range result.Roots {
+						if result.Roots[i].Node.Bytes != pred.Sections[i].Bytes {
+							t.Errorf("op[%d] Bytes: actual=%d predicted=%d",
+								i, result.Roots[i].Node.Bytes, pred.Sections[i].Bytes)
+						}
+						if result.Roots[i].Node.Files != pred.Sections[i].Files {
+							t.Errorf("op[%d] Files: actual=%d predicted=%d",
+								i, result.Roots[i].Node.Files, pred.Sections[i].Files)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 // TestFileAsOperand: a file used as a root operand.
 func TestFileAsOperand(t *testing.T) {
 	spec := testfix.NewFileAsOperand()

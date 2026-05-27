@@ -35,7 +35,8 @@ const (
 	// Shallow is OR'd into a Mode via the higher bits to request the
 	// oracle's --shallow analogue (skip Phase C). Use Mode.IsShallow /
 	// Mode.Base to introspect.
-	modeShallowBit Mode = 1 << 8
+	modeShallowBit    Mode = 1 << 8
+	modeCountLinksBit Mode = 1 << 9
 )
 
 // Shallow returns this mode with the shallow bit set.
@@ -44,8 +45,14 @@ func (m Mode) Shallow() Mode { return m | modeShallowBit }
 // IsShallow reports whether the shallow modifier is set.
 func (m Mode) IsShallow() bool { return m&modeShallowBit != 0 }
 
+// CountLinks returns this mode with the -l (count-links) bit set.
+func (m Mode) CountLinks() Mode { return m | modeCountLinksBit }
+
+// IsCountLinks reports whether the count-links modifier is set.
+func (m Mode) IsCountLinks() bool { return m&modeCountLinksBit != 0 }
+
 // Base returns the underlying disk/apparent mode without modifier bits.
-func (m Mode) Base() Mode { return m &^ modeShallowBit }
+func (m Mode) Base() Mode { return m &^ (modeShallowBit | modeCountLinksBit) }
 
 // Spec is the declarative description of an on-disk fixture.
 type Spec struct {
@@ -443,13 +450,19 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 	}
 
 	// Walk dirSightings and leafSightings again to attribute.
+	// Under --count-links (Mode.IsCountLinks()), every sighting gets
+	// full bytes — no lex-attribution. Otherwise the lex-min sighting
+	// owns.
 	for path, sights := range dirSightings {
 		l := o.dirs[path]
 		di := devIno{l.Dev, l.Ino}
 		ownerSighting := dirInodeOwners[di]
 		ownerSelf := dirSelfBytesOf(l, mode)
 		for _, s := range sights {
-			if s.opIdx == ownerSighting.opIdx {
+			if mode.IsCountLinks() {
+				// Every sighting credits self-bytes.
+				sectionStats[s.opIdx].OwnBytes += ownerSelf
+			} else if s.opIdx == ownerSighting.opIdx {
 				// This operand owns this dir-inode's self-bytes.
 				if s.path == ownerSighting.path {
 					// (For hard-linked dirs we'd need the path tiebreak,
@@ -466,7 +479,8 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 		ownerSighting := leafInodeOwners[di]
 		bytes := leafBytesOf(l, mode)
 		for _, s := range sights {
-			isOwner := s.opIdx == ownerSighting.opIdx && s.path == ownerSighting.path
+			isOwner := mode.IsCountLinks() ||
+				(s.opIdx == ownerSighting.opIdx && s.path == ownerSighting.path)
 			rowBytes := int64(0)
 			rowFiles := int64(0)
 			if isOwner {
@@ -514,21 +528,26 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 		bytes := int64(0)
 		files := int64(0)
 
-		// Dirs that this operand owns.
+		// Dirs that this operand owns. Under -l every sighting credits;
+		// otherwise only the lex-min owner does.
 		dirsOwned := make(map[string]bool)
 		for _, dpath := range ss.DirsInSection {
 			di := devIno{o.dirs[dpath].Dev, o.dirs[dpath].Ino}
 			ownerSighting := dirInodeOwners[di]
-			if ownerSighting.opIdx == i && ownerSighting.path == dpath {
+			isOwner := mode.IsCountLinks() ||
+				(ownerSighting.opIdx == i && ownerSighting.path == dpath)
+			if isOwner {
 				dirsOwned[dpath] = true
 				bytes += dirSelfBytesOf(o.dirs[dpath], mode)
 			}
 		}
-		// Leaves that this operand owns.
+		// Leaves that this operand owns (same rule).
 		for _, lpath := range ss.LeavesInSection {
 			di := devIno{o.leaves[lpath].Dev, o.leaves[lpath].Ino}
 			ownerSighting := leafInodeOwners[di]
-			if ownerSighting.opIdx == i && ownerSighting.path == lpath {
+			isOwner := mode.IsCountLinks() ||
+				(ownerSighting.opIdx == i && ownerSighting.path == lpath)
+			if isOwner {
 				bytes += leafBytesOf(o.leaves[lpath], mode)
 				files++
 			}
@@ -545,7 +564,7 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 			var rootBytes, rootFiles int64
 			if oc.Kind == KindDir {
 				rootBytes = dirOwnBytes(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
-				rootFiles = dirOwnFiles(o, oc.Path, i, leafInodeOwners)
+				rootFiles = dirOwnFiles(o, oc.Path, i, leafInodeOwners, mode)
 			} else if l, ok := o.leaves[oc.Path]; ok {
 				di := devIno{l.Dev, l.Ino}
 				owner := leafInodeOwners[di]
@@ -591,7 +610,7 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 				// operand. Matches PHASE_2.md § 4.4.1.
 				sectionBytes = dirOwnBytes(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
 				sectionOwnBytes = sectionBytes
-				sectionFiles = dirOwnFiles(o, oc.Path, i, leafInodeOwners)
+				sectionFiles = dirOwnFiles(o, oc.Path, i, leafInodeOwners, mode)
 			} else {
 				sectionBytes, sectionFiles = rollupSubtree(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
 				sectionOwnBytes = dirOwnBytes(o, oc.Path, i, dirInodeOwners, leafInodeOwners, mode)
@@ -624,7 +643,7 @@ func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
 						// Shallow: each child dir-row shows only its
 						// OwnBytes / OwnFiles (no rollup).
 						childBytes = childOwn
-						childFiles = dirOwnFiles(o, dpath, i, leafInodeOwners)
+						childFiles = dirOwnFiles(o, dpath, i, leafInodeOwners, mode)
 					} else {
 						childBytes, childFiles = rollupSubtree(o, dpath, i, dirInodeOwners, leafInodeOwners, mode)
 					}
@@ -717,7 +736,8 @@ func dirOwnBytes(o *Oracle, path string, opIdx int, dirOwners map[devIno]sightin
 	}
 	di := devIno{d.Dev, d.Ino}
 	var bytes int64
-	if owner := dirOwners[di]; owner.opIdx == opIdx && owner.path == path {
+	// Self-bytes: under -l every sighting credits; else lex-min owner only.
+	if mode.IsCountLinks() || (dirOwners[di].opIdx == opIdx && dirOwners[di].path == path) {
 		bytes += dirSelfBytesOf(d, mode)
 	}
 	for lp, l := range o.leaves {
@@ -725,7 +745,8 @@ func dirOwnBytes(o *Oracle, path string, opIdx int, dirOwners map[devIno]sightin
 			continue
 		}
 		ldi := devIno{l.Dev, l.Ino}
-		if owner := leafOwners[ldi]; owner.opIdx == opIdx && owner.path == lp {
+		// Leaf-bytes: same rule — under -l every sighting; else owner only.
+		if mode.IsCountLinks() || (leafOwners[ldi].opIdx == opIdx && leafOwners[ldi].path == lp) {
 			bytes += leafBytesOf(l, mode)
 		}
 	}
@@ -733,17 +754,18 @@ func dirOwnBytes(o *Oracle, path string, opIdx int, dirOwners map[devIno]sightin
 }
 
 // dirOwnFiles returns the OwnFiles count for one DirNode: the number of
-// direct-child leaves this operand owns. Mirrors reducer's Phase B
-// write to DirNode.OwnFiles. Mode-independent — file count is a pure
-// count, not size-dependent.
-func dirOwnFiles(o *Oracle, path string, opIdx int, leafOwners map[devIno]sighting) int64 {
+// direct-child leaves this operand owns (or every direct-child sighting
+// under -l). Mirrors reducer's Phase B write to DirNode.OwnFiles.
+// File count is mode-bit aware: CountLinks counts every sighting.
+func dirOwnFiles(o *Oracle, path string, opIdx int, leafOwners map[devIno]sighting, mode Mode) int64 {
 	var files int64
 	for lp, l := range o.leaves {
 		if filepath.Dir(lp) != path {
 			continue
 		}
 		ldi := devIno{l.Dev, l.Ino}
-		if owner := leafOwners[ldi]; owner.opIdx == opIdx && owner.path == lp {
+		owner := leafOwners[ldi]
+		if mode.IsCountLinks() || (owner.opIdx == opIdx && owner.path == lp) {
 			files++
 		}
 	}
@@ -751,14 +773,14 @@ func dirOwnFiles(o *Oracle, path string, opIdx int, leafOwners map[devIno]sighti
 }
 
 // rollupSubtree computes the rolled-up (Bytes, Files) for `path` and all
-// its descendants, attributing only contributions owned by operand `opIdx`.
+// its descendants, attributing contributions per mode: default = lex-min
+// owner only; CountLinks = every sighting.
 func rollupSubtree(o *Oracle, path string, opIdx int, dirOwners map[devIno]sighting, leafOwners map[devIno]sighting, mode Mode) (int64, int64) {
 	var bytes, files int64
-	// Self-bytes for this dir if owned.
 	if d, ok := o.dirs[path]; ok {
 		di := devIno{d.Dev, d.Ino}
 		owner := dirOwners[di]
-		if owner.opIdx == opIdx && owner.path == path {
+		if mode.IsCountLinks() || (owner.opIdx == opIdx && owner.path == path) {
 			bytes += dirSelfBytesOf(d, mode)
 		}
 		// Children: dirs under this path, leaves under this path.
@@ -774,7 +796,7 @@ func rollupSubtree(o *Oracle, path string, opIdx int, dirOwners map[devIno]sight
 				ll := o.leaves[lp]
 				ldi := devIno{ll.Dev, ll.Ino}
 				owner := leafOwners[ldi]
-				if owner.opIdx == opIdx && owner.path == lp {
+				if mode.IsCountLinks() || (owner.opIdx == opIdx && owner.path == lp) {
 					bytes += leafBytesOf(ll, mode)
 					files++
 				}

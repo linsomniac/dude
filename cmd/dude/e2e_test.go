@@ -219,6 +219,54 @@ func TestE2E_FixturesAgainstOracle(t *testing.T) {
 	}
 }
 
+// TestE2E_CountLinksDuParity: `dude -l --json --bytes <ops>` summed
+// over per-operand totals must equal `du -l -B1 -s <ops>` summed.
+// `du -l` disables cross-operand dedup (each operand reports its full
+// tree) and is the canonical oracle for -l on non-overlapping fixtures
+// (SPEC § 11.2 "Grand totals — overlapping operands with -l").
+func TestE2E_CountLinksDuParity(t *testing.T) {
+	if duBinary == "" {
+		t.Skip("GNU du 9.x not available")
+	}
+	built := testfix.NewHardlinkAcrossDirs().Build(t)
+	operand := built.Root
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stdout, stderr, code := runDudeBinary(ctx, t, "--json", "--bytes", "-l", operand)
+	if code != 0 {
+		t.Fatalf("dude exit=%d stderr=%s", code, stderr)
+	}
+	var doc struct {
+		Totals struct {
+			Bytes int64 `json:"bytes"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatal(err)
+	}
+	// du -l -B1 -s <op> emits a single summary line per operand.
+	cmd := exec.Command(duBinary, "-l", "-B1", "-s", operand)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("du -l: %v", err)
+	}
+	var duSum int64
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 1 {
+			continue
+		}
+		n, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		duSum += n
+	}
+	if doc.Totals.Bytes != duSum {
+		t.Errorf("du -l parity: dude=%d du=%d", doc.Totals.Bytes, duSum)
+	}
+}
+
 // TestE2E_SymlinkToDirTrailingSlash: SPEC § 6.3 step 2's POSIX
 // trailing-slash rule. When the operand ends with `/` AND Lstat reveals
 // a symlink, the CLI does a second Stat that follows the link and walks
