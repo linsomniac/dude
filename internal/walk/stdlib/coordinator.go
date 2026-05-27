@@ -136,13 +136,6 @@ func (c *coordinator) inFlight() int64 {
 	return c.inflight
 }
 
-// queueLen returns the current queue length. Test-only.
-func (c *coordinator) queueLen() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.q)
-}
-
 // isCancelled reports whether the watcher has set the cancel flag. Test-only.
 func (c *coordinator) isCancelled() bool {
 	c.mu.Lock()

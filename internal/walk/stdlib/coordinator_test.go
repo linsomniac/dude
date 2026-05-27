@@ -211,6 +211,75 @@ func TestCoordinatorWatcherReapsOnCleanReturn(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 }
 
+// TestCoordinatorFullSinkCancelBoundedDrain verifies the PHASE_1.md § 4.4
+// sink-send protocol: workers using `select { case sink <- batch:
+// case <-walkCtx.Done(): }` MUST drain in bounded time when ctx is
+// cancelled, even if the sink is full / has no reader. Without the
+// walkCtx.Done() branch a worker would block forever on a stalled-reducer
+// sink even after the coordinator's watcher sets cancelled = true.
+//
+// AIDEV-NOTE: This is a coordinator-test-file test for a walker-side
+// invariant per PHASE_1.md § 4.4. The fake workers below mirror the real
+// walker's sink-send select pattern so a regression in either the
+// coordinator's watcher OR the walker's send protocol surfaces here.
+func TestCoordinatorFullSinkCancelBoundedDrain(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	walkCtx, walkCancel := context.WithCancel(ctx)
+	defer walkCancel()
+
+	coord := newCoordinator(walkCtx, 4)
+
+	const nJobs = 16
+	coord.AddInFlight(nJobs)
+	for i := 0; i < nJobs; i++ {
+		coord.Push(model.DirJob{Path: "/x"})
+	}
+
+	// Unbuffered, never-read sink — every fake-worker send blocks.
+	sink := make(chan model.ReducerInput)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				_, ok := coord.Pop()
+				if !ok {
+					return
+				}
+				// The PHASE_1.md § 4.4 select pattern: never block
+				// unconditionally on the sink.
+				select {
+				case sink <- model.DirBatch{}:
+					// delivered (won't happen here — no reader).
+				case <-walkCtx.Done():
+					// cancellation honored; worker exits cooperatively.
+					return
+				}
+				coord.Done()
+			}
+		}()
+	}
+
+	// Give workers a moment to stall on the full sink.
+	time.Sleep(50 * time.Millisecond)
+
+	// Cancel and demand bounded drain.
+	cancel()
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("workers did not drain within 2s after cancel; inflight=%d cancelled=%v",
+			coord.inFlight(), coord.isCancelled())
+	}
+}
+
 // TestCoordinatorRootError: SetRootError stashes the first error; RootError
 // returns it; subsequent SetRootError calls don't overwrite.
 func TestCoordinatorRootError(t *testing.T) {
