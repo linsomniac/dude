@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/jafo/dude/internal/histo"
 	"github.com/jafo/dude/internal/model"
 	"github.com/jafo/dude/internal/reduce"
 	"github.com/jafo/dude/internal/testfix"
@@ -586,5 +587,62 @@ func TestFileAsOperand(t *testing.T) {
 	}
 	if result.Roots[0].Spec.Kind != model.KindFile {
 		t.Errorf("operand Kind = %v; want KindFile", result.Roots[0].Spec.Kind)
+	}
+}
+
+// TestPredictWithHistoSize: oracle's size-histogram prediction matches
+// the reducer when --histo=size is set (PHASE_3.md § 4.9 + § 4.2.2).
+func TestPredictWithHistoSize(t *testing.T) {
+	spec := testfix.NewSmallFlatTree()
+	built := spec.Build(t)
+
+	pred := built.Oracle.PredictWithHisto(
+		[]string{built.Root},
+		testfix.OracleOpts{Mode: testfix.ModeDisk, HistoSet: []string{"size"}},
+	)
+	if pred.Histo == nil || pred.Histo.Size == nil {
+		t.Fatalf("PredictWithHisto returned no Size histogram: %+v", pred.Histo)
+	}
+
+	hs := &histo.Set{Size: &histo.Size{}}
+	result := runDude(t, built.Root, []string{built.Root},
+		model.WalkOptions{Workers: 1},
+		reduce.ReducerOptions{RenderDepth: 1, Histo: hs})
+	if result.Histo != hs {
+		t.Fatalf("reducer didn't surface Histo on Result")
+	}
+
+	if pred.Histo.Size.Counts != hs.Size.Counts {
+		t.Errorf("Size.Counts mismatch:\n predicted=%v\n actual=%v", pred.Histo.Size.Counts, hs.Size.Counts)
+	}
+	if pred.Histo.Size.Bytes != hs.Size.Bytes {
+		t.Errorf("Size.Bytes mismatch:\n predicted=%v\n actual=%v", pred.Histo.Size.Bytes, hs.Size.Bytes)
+	}
+}
+
+// TestPredictWithHistoCountConservation: under default dedup AND non-shallow,
+// Σ size.count == totals.files for every fixture exercised here.
+func TestPredictWithHistoCountConservation(t *testing.T) {
+	specs := []func() *testfix.Spec{
+		testfix.NewSmallFlatTree,
+		testfix.NewHardlinkAcrossDirs,
+		testfix.NewSparseAndZeroByte,
+	}
+	for _, sf := range specs {
+		spec := sf()
+		t.Run(spec.Name, func(t *testing.T) {
+			built := spec.Build(t)
+			hs := &histo.Set{Size: &histo.Size{}}
+			result := runDude(t, built.Root, []string{built.Root},
+				model.WalkOptions{Workers: 1},
+				reduce.ReducerOptions{RenderDepth: 1, Histo: hs})
+			var sum int64
+			for _, c := range hs.Size.Counts {
+				sum += c
+			}
+			if sum != result.Totals.Files {
+				t.Errorf("count-conservation broken: Σ size.count=%d vs totals.files=%d", sum, result.Totals.Files)
+			}
+		})
 	}
 }

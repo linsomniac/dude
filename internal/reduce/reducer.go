@@ -7,6 +7,7 @@ import (
 	"context"
 	"path/filepath"
 
+	"github.com/jafo/dude/internal/histo"
 	"github.com/jafo/dude/internal/model"
 )
 
@@ -30,6 +31,11 @@ type ReducerOptions struct {
 	// AddEntry / AddErrs / AddDir as batches stream in. Nil disables
 	// (PHASE_2.md § 4.4.2 / § 4.5).
 	Progress ProgressHook
+	// Histo is the set of opt-in histogram accumulators. Nil = no
+	// histograms (cost-free; PHASE_3.md § 4.2.1). Phase B's per-leaf hook
+	// updates size/ext under the inclusion predicate; phaseBHistoTree
+	// updates tree once per owner dir.
+	Histo *histo.Set
 }
 
 // ProgressHook is the subset of *progress.Progress the reducer uses.
@@ -58,6 +64,11 @@ type Result struct {
 	Roots       []*RootInfo
 	Totals      Totals
 	Interrupted bool
+	// Histo points to the histogram set the reducer was configured with
+	// (same pointer as ReducerOptions.Histo). Nil unless --histo was
+	// enabled. The renderer reads this for the optional histograms field
+	// in JSON and the histogram blocks in text output (PHASE_3.md § 4.2.1).
+	Histo *histo.Set
 }
 
 // RootInfo carries per-operand state the renderer needs. AttributedTo
@@ -152,9 +163,11 @@ func (r *Reducer) Run(ctx context.Context, sink <-chan model.ReducerInput, roots
 	r.phaseB1()
 	// Phase B.2 — leaf attribution.
 	r.phaseB2()
-	// Phase B post-pass — compute AttributedTo while maps still alive,
-	// then drop the inode maps and prune Leaves.
+	// Phase B post-pass — compute AttributedTo, run the tree-histogram
+	// pass (needs dirInodes alive AND Leaves un-pruned for fanout), then
+	// drop the inode maps and prune Leaves.
 	r.computeAttributedTo()
+	r.phaseBHistoTree()
 	r.dirInodes = nil
 	r.leafInodes = nil
 	r.pruneLeaves()
@@ -187,6 +200,7 @@ func (r *Reducer) Run(ctx context.Context, sink <-chan model.ReducerInput, roots
 		Roots:       r.rootInfo,
 		Totals:      r.totals,
 		Interrupted: interrupted,
+		Histo:       r.opts.Histo,
 	}, nil
 }
 
@@ -387,6 +401,7 @@ func (r *Reducer) phaseB2() {
 				s.Leaf.Files = 1
 				s.Leaf.Parent.OwnBytes += rec.Bytes
 				s.Leaf.Parent.OwnFiles += 1
+				r.histoAddLeaf(s.Leaf)
 			}
 			continue
 		}
@@ -395,7 +410,54 @@ func (r *Reducer) phaseB2() {
 		owner.Leaf.Files = 1
 		owner.Leaf.Parent.OwnBytes += rec.Bytes
 		owner.Leaf.Parent.OwnFiles += 1
+		r.histoAddLeaf(owner.Leaf)
 		// Losing sightings: Bytes/Files stay zero by zero-value default.
+	}
+}
+
+// histoAddLeaf updates the size & ext histograms for a leaf that has just
+// been attributed (Files > 0 by construction at this callsite). Under
+// --shallow the predicate tightens to operand-root direct children only,
+// matching shallow Totals.Files aggregation (PHASE_3.md § 4.2.2).
+func (r *Reducer) histoAddLeaf(leaf *model.LeafResult) {
+	if r.opts.Histo == nil {
+		return
+	}
+	if r.opts.Shallow && (leaf.Parent == nil || leaf.Parent.Depth != 0) {
+		return
+	}
+	r.opts.Histo.Size.AddFile(leaf.Bytes)
+	if leaf.Kind == model.KindFile {
+		r.opts.Histo.Ext.AddFile(leaf.Name, leaf.Bytes)
+	}
+}
+
+// phaseBHistoTree updates the tree histogram. Runs BETWEEN
+// computeAttributedTo and the dirInodes/leafInodes drop + pruneLeaves so
+// owner-determination and fanout (counted as len(Children) + len(Leaves)
+// before pruning) both reflect post-Phase-B state with full data
+// (PHASE_3.md § 4.2.3).
+//
+// Tree histogram is NOT shallow-gated: it describes the walked directory
+// shape, which is independent of leaf-attribution policy.
+func (r *Reducer) phaseBHistoTree() {
+	if r.opts.Histo == nil || r.opts.Histo.Tree == nil {
+		return
+	}
+	for _, rec := range r.dirInodes {
+		if len(rec.Sightings) == 0 {
+			continue
+		}
+		if r.opts.CountLinks {
+			for _, s := range rec.Sightings {
+				fanout := len(s.Node.Children) + len(s.Node.Leaves)
+				r.opts.Histo.Tree.AddDir(s.Node.Depth, fanout)
+			}
+			continue
+		}
+		owner := argminDirSighting(rec.Sightings)
+		fanout := len(owner.Node.Children) + len(owner.Node.Leaves)
+		r.opts.Histo.Tree.AddDir(owner.Node.Depth, fanout)
 	}
 }
 

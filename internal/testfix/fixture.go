@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/jafo/dude/internal/histo"
 )
 
 // Mode picks between disk and apparent accounting modes for predictions.
@@ -224,6 +226,28 @@ func (s *Spec) Build(t *testing.T) Built {
 type ExpectedScenario struct {
 	Sections []ExpectedSection
 	Totals   ExpectedTotals
+	// Histo is populated only by PredictWithHisto when opts.HistoSet has
+	// entries (PHASE_3.md § 4.9). Nil for plain Predict() callers.
+	Histo *PredictedHisto
+}
+
+// PredictedHisto mirrors reducer.Result.Histo. Each field non-nil iff the
+// corresponding histogram was requested via OracleOpts.HistoSet.
+type PredictedHisto struct {
+	Size *histo.Size
+	Ext  *histo.Ext
+	Tree *histo.Tree
+}
+
+// OracleOpts carries non-boolean prediction state. For boolean toggles
+// (Shallow/CountLinks/Dereference/OneFS), use Mode bit modifiers; for
+// histogram-set state, use this struct (PHASE_3.md § 4.9).
+//
+// AIDEV-NOTE: --tree, --depth, --bars do NOT need oracle state — they
+// affect text rendering only, not the predicted accounting tree.
+type OracleOpts struct {
+	Mode     Mode
+	HistoSet []string // subset of {"size", "ext", "tree"}; empty = no histogram
 }
 
 // ExpectedSection mirrors a render.jsonSection / a flat section, with the
@@ -1169,4 +1193,179 @@ func NewFifoSpecial() *Spec {
 		Specials: []SpecialSpec{{Path: "pipe"}},
 		Files:    []FileSpec{{Path: "regular", Bytes: []byte("regular contents")}},
 	}
+}
+
+// PredictWithHisto runs Predict + a histogram prediction pass when
+// opts.HistoSet has entries. Returns the same *ExpectedScenario as
+// Predict(operands, opts.Mode), plus the new Histo field populated to
+// mirror reducer.Result.Histo (PHASE_3.md § 4.9).
+//
+// AIDEV-NOTE: This is an independent reimplementation of the reducer's
+// histogram updates (PHASE_3.md § 4.2.2 + § 4.2.3). Intentional duplication
+// catches reducer bugs — same pattern as Phase 1/2 oracle.
+func (o *Oracle) PredictWithHisto(operands []string, opts OracleOpts) *ExpectedScenario {
+	scenario := o.Predict(operands, opts.Mode)
+	if len(opts.HistoSet) == 0 {
+		return scenario
+	}
+
+	// Build the Set with allocated accumulators per HistoSet.
+	set := &PredictedHisto{}
+	enabled := make(map[string]bool, len(opts.HistoSet))
+	for _, id := range opts.HistoSet {
+		enabled[id] = true
+	}
+	if enabled["size"] {
+		set.Size = &histo.Size{}
+	}
+	if enabled["ext"] {
+		set.Ext = &histo.Ext{}
+	}
+	if enabled["tree"] {
+		set.Tree = &histo.Tree{}
+	}
+
+	// Re-derive the leaf/dir owner maps and the operand context set.
+	opCtxs := make([]string, len(operands))
+	opKinds := make([]string, len(operands))
+	for i, op := range operands {
+		abs, err := filepath.Abs(op)
+		if err != nil {
+			panic(fmt.Sprintf("oracle: Abs(%q): %v", op, err))
+		}
+		opCtxs[i] = filepath.Clean(abs)
+		opKinds[i] = KindDir
+		if _, isDir := o.dirs[opCtxs[i]]; !isDir {
+			if l, ok := o.leaves[opCtxs[i]]; ok {
+				opKinds[i] = l.Kind
+			}
+		}
+	}
+	// Operand-path set for shallow leaf gating.
+	operandPaths := make(map[string]bool, len(opCtxs))
+	for _, p := range opCtxs {
+		operandPaths[p] = true
+	}
+
+	// Reach set: leaves & dirs accessible from any dir operand (and the
+	// non-dir-operand leaves themselves).
+	leafSightings := make(map[string][]sighting)
+	dirSightings := make(map[string][]sighting)
+	for i, p := range opCtxs {
+		if opKinds[i] != KindDir {
+			leafSightings[p] = append(leafSightings[p], sighting{opIdx: i, path: p})
+			continue
+		}
+		for dp := range o.dirs {
+			if isUnder(dp, p) {
+				dirSightings[dp] = append(dirSightings[dp], sighting{opIdx: i, path: dp})
+			}
+		}
+		for lp := range o.leaves {
+			if isUnder(lp, p) {
+				leafSightings[lp] = append(leafSightings[lp], sighting{opIdx: i, path: lp})
+			}
+		}
+	}
+
+	// dir-inode owner per (dev, ino).
+	dirInodeOwners := make(map[devIno]sighting)
+	for path, sights := range dirSightings {
+		di := devIno{o.dirs[path].Dev, o.dirs[path].Ino}
+		for _, s := range sights {
+			cur, ok := dirInodeOwners[di]
+			if !ok || sLess(s.path, s.opIdx, cur.path, cur.opIdx) {
+				dirInodeOwners[di] = s
+			}
+		}
+	}
+
+	// leaf-inode owner per (dev, ino).
+	leafInodeOwners := make(map[devIno]sighting)
+	for path, sights := range leafSightings {
+		l := o.leaves[path]
+		di := devIno{l.Dev, l.Ino}
+		for _, s := range sights {
+			cur, ok := leafInodeOwners[di]
+			if !ok || sLess(s.path, s.opIdx, cur.path, cur.opIdx) {
+				leafInodeOwners[di] = s
+			}
+		}
+	}
+
+	// Leaf histogram pass (size + ext).
+	if set.Size != nil || set.Ext != nil {
+		for path, sights := range leafSightings {
+			l := o.leaves[path]
+			di := devIno{l.Dev, l.Ino}
+			owner := leafInodeOwners[di]
+			bytes := leafBytesOf(l, opts.Mode)
+			for _, s := range sights {
+				isOwner := opts.Mode.IsCountLinks() ||
+					(s.opIdx == owner.opIdx && s.path == owner.path)
+				if !isOwner {
+					continue
+				}
+				// Shallow gate: only operand-root direct children contribute.
+				if opts.Mode.IsShallow() {
+					parent := filepath.Dir(s.path)
+					if !operandPaths[parent] && s.path != parent {
+						// For non-dir operands, the "parent" check doesn't
+						// apply — the leaf IS the operand root. Allow when
+						// the leaf path is itself an operand.
+						if !operandPaths[s.path] {
+							continue
+						}
+					}
+				}
+				if set.Size != nil {
+					set.Size.AddFile(bytes)
+				}
+				if set.Ext != nil && l.Kind == KindFile {
+					set.Ext.AddFile(filepath.Base(path), bytes)
+				}
+			}
+		}
+	}
+
+	// Tree histogram pass (dir-level). Not shallow-gated.
+	if set.Tree != nil {
+		for path, sights := range dirSightings {
+			d := o.dirs[path]
+			di := devIno{d.Dev, d.Ino}
+			owner := dirInodeOwners[di]
+			// Compute fanout: direct-child dirs + direct-child leaves.
+			fanout := 0
+			for dp := range o.dirs {
+				if dp != path && filepath.Dir(dp) == path {
+					fanout++
+				}
+			}
+			for lp := range o.leaves {
+				if filepath.Dir(lp) == path {
+					fanout++
+				}
+			}
+			// Depth = lex distance from owner's operand root path.
+			depthOf := func(operandPath, dirPath string) int {
+				if dirPath == operandPath {
+					return 0
+				}
+				rel := strings.TrimPrefix(dirPath, operandPath+string(filepath.Separator))
+				return strings.Count(rel, string(filepath.Separator)) + 1
+			}
+			for _, s := range sights {
+				isOwner := opts.Mode.IsCountLinks() ||
+					(s.opIdx == owner.opIdx && s.path == owner.path)
+				if !isOwner {
+					continue
+				}
+				depth := depthOf(opCtxs[s.opIdx], path)
+				set.Tree.AddDir(depth, fanout)
+			}
+		}
+	}
+
+	scenario.Histo = set
+	return scenario
 }

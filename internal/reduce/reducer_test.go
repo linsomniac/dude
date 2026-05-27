@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/jafo/dude/internal/histo"
 	"github.com/jafo/dude/internal/model"
 	"github.com/jafo/dude/internal/reduce"
 )
@@ -652,5 +653,191 @@ func TestDirNodeDepthPopulated(t *testing.T) {
 	b := a.Children[0]
 	if b.Depth != 2 {
 		t.Errorf("/r/a/b Depth = %d; want 2", b.Depth)
+	}
+}
+
+// --- Phase 3 M4 histogram tests ---
+
+// TestReducerSizeHisto: per-leaf bucket attribution under default dedup.
+func TestReducerSizeHisto(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{
+			DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false,
+			Entries: []model.Entry{
+				{Name: "small", Kind: model.KindFile, Dev: 1, Ino: 1, Bytes: 500}, // <1 KiB
+				{Name: "big", Kind: model.KindFile, Dev: 1, Ino: 2, Bytes: 2048},  // 1-10 KiB
+				{Name: "big2", Kind: model.KindFile, Dev: 1, Ino: 3, Bytes: 5000}, // 1-10 KiB
+			},
+		},
+	}
+	hs := &histo.Set{Size: &histo.Size{}}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1, Histo: hs}, roots, batches)
+	if res.Histo != hs {
+		t.Fatalf("Result.Histo pointer != opts.Histo")
+	}
+	if hs.Size.Counts[histo.Bucket0_1KiB] != 1 {
+		t.Errorf("Bucket0_1KiB count = %d; want 1", hs.Size.Counts[histo.Bucket0_1KiB])
+	}
+	if hs.Size.Counts[histo.Bucket1_10KiB] != 2 {
+		t.Errorf("Bucket1_10KiB count = %d; want 2", hs.Size.Counts[histo.Bucket1_10KiB])
+	}
+	if got := hs.Size.Bytes[histo.Bucket1_10KiB]; got != 2048+5000 {
+		t.Errorf("Bucket1_10KiB bytes = %d; want %d", got, 2048+5000)
+	}
+}
+
+// TestReducerExtHisto: per-extension grouping; only KindFile contributes.
+func TestReducerExtHisto(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{
+			DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false,
+			Entries: []model.Entry{
+				{Name: "a.log", Kind: model.KindFile, Dev: 1, Ino: 1, Bytes: 100},
+				{Name: "b.LOG", Kind: model.KindFile, Dev: 1, Ino: 2, Bytes: 200},
+				{Name: "link", Kind: model.KindSymlink, Dev: 1, Ino: 3, Bytes: 8}, // excluded
+				{Name: "c", Kind: model.KindFile, Dev: 1, Ino: 4, Bytes: 50},      // no ext → ""
+			},
+		},
+	}
+	hs := &histo.Set{Ext: &histo.Ext{}}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1, Histo: hs}, roots, batches)
+	_ = res
+	if got := hs.Ext.Stats["log"]; got == nil || got.Count != 2 || got.Bytes != 300 {
+		t.Errorf("log: %+v", got)
+	}
+	if got := hs.Ext.Stats[""]; got == nil || got.Count != 1 {
+		t.Errorf("(none): %+v", got)
+	}
+	// Symlink should not be in any extension.
+	for _, s := range hs.Ext.Stats {
+		if s.Count > 0 && s.Bytes == 8 {
+			t.Errorf("symlink leaked into ext histogram: %+v", s)
+		}
+	}
+}
+
+// TestReducerTreeHisto: per-dir owner contribution; depth + fanout.
+func TestReducerTreeHisto(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 1,
+			Entries: []model.Entry{
+				{Name: "x", Kind: model.KindFile, Dev: 1, Ino: 1, Bytes: 100},
+				{Name: "y", Kind: model.KindFile, Dev: 1, Ino: 2, Bytes: 100},
+			},
+		},
+		model.DirBatch{DirPath: "/r/a", DirDev: 1, DirIno: 101, RootIdx: 0, Depth: 1, Continued: false},
+	}
+	hs := &histo.Set{Tree: &histo.Tree{}}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 3, Histo: hs}, roots, batches)
+	_ = res
+	// 2 dirs walked. /r has fanout 3 (2 leaves + 1 child dir); /r/a has fanout 0.
+	if hs.Tree.DepthCounts[0] != 1 {
+		t.Errorf("DepthCounts[0] = %d; want 1", hs.Tree.DepthCounts[0])
+	}
+	if hs.Tree.DepthCounts[1] != 1 {
+		t.Errorf("DepthCounts[1] = %d; want 1", hs.Tree.DepthCounts[1])
+	}
+	// /r has 3 children → Fanout1_9; /r/a has 0 → Fanout0.
+	if hs.Tree.FanoutBuckets[histo.Fanout0] != 1 {
+		t.Errorf("Fanout0 = %d; want 1", hs.Tree.FanoutBuckets[histo.Fanout0])
+	}
+	if hs.Tree.FanoutBuckets[histo.Fanout1_9] != 1 {
+		t.Errorf("Fanout1_9 = %d; want 1", hs.Tree.FanoutBuckets[histo.Fanout1_9])
+	}
+}
+
+// TestReducerHistoShallowGate: under --shallow, only operand-root direct
+// leaves contribute to size/ext (matches Totals.Files semantic).
+func TestReducerHistoShallowGate(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 1,
+			Entries: []model.Entry{
+				{Name: "top", Kind: model.KindFile, Dev: 1, Ino: 1, Bytes: 100}, // operand-root direct child
+			},
+		},
+		model.DirBatch{DirPath: "/r/a", DirDev: 1, DirIno: 101, RootIdx: 0, Depth: 1, Continued: false,
+			Entries: []model.Entry{
+				{Name: "deep", Kind: model.KindFile, Dev: 1, Ino: 2, Bytes: 200}, // deep — should NOT contribute under shallow
+			},
+		},
+	}
+	hs := &histo.Set{Size: &histo.Size{}, Ext: &histo.Ext{}}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 5, Shallow: true, Histo: hs}, roots, batches)
+	if res.Totals.Files != 1 {
+		t.Errorf("shallow totals.Files = %d; want 1 (only operand-root direct child)", res.Totals.Files)
+	}
+	// Under shallow, only "top" contributes to size histogram.
+	var totalCount int64
+	for _, c := range hs.Size.Counts {
+		totalCount += c
+	}
+	if totalCount != 1 {
+		t.Errorf("shallow size.count = %d; want 1 (count-conservation)", totalCount)
+	}
+}
+
+// TestReducerHistoCountLinks: under -l, every sighting contributes.
+func TestReducerHistoCountLinks(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	// Two hardlinks to the same inode under -l → 2 contributions.
+	batches := []model.ReducerInput{
+		model.DirBatch{
+			DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false,
+			Entries: []model.Entry{
+				{Name: "a", Kind: model.KindFile, Dev: 1, Ino: 1, Bytes: 1000},
+				{Name: "b", Kind: model.KindFile, Dev: 1, Ino: 1, Bytes: 1000}, // same inode
+			},
+		},
+	}
+	hs := &histo.Set{Size: &histo.Size{}}
+	_ = feed(t, reduce.ReducerOptions{RenderDepth: 1, CountLinks: true, Histo: hs}, roots, batches)
+	// 1000 bytes < 1024 → Bucket0_1KiB. Under -l, both sightings contribute.
+	if hs.Size.Counts[histo.Bucket0_1KiB] != 2 {
+		t.Errorf("under -l, Bucket0_1KiB count = %d; want 2", hs.Size.Counts[histo.Bucket0_1KiB])
+	}
+}
+
+// TestReducerHistoCountConservation: Σ size.count == Totals.Files in the
+// default-dedup non-shallow case.
+func TestReducerHistoCountConservation(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{
+			DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 1,
+			Entries: []model.Entry{
+				{Name: "a", Kind: model.KindFile, Dev: 1, Ino: 1, Bytes: 100},
+				{Name: "b", Kind: model.KindFile, Dev: 1, Ino: 2, Bytes: 200},
+			},
+		},
+		model.DirBatch{DirPath: "/r/sub", DirDev: 1, DirIno: 101, RootIdx: 0, Depth: 1, Continued: false,
+			Entries: []model.Entry{
+				{Name: "c", Kind: model.KindFile, Dev: 1, Ino: 3, Bytes: 300},
+			},
+		},
+	}
+	hs := &histo.Set{Size: &histo.Size{}}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 5, Histo: hs}, roots, batches)
+	var sum int64
+	for _, c := range hs.Size.Counts {
+		sum += c
+	}
+	if sum != res.Totals.Files {
+		t.Errorf("count-conservation broken: Σ size.count=%d vs totals.files=%d", sum, res.Totals.Files)
 	}
 }
