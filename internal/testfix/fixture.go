@@ -1,0 +1,770 @@
+// Package testfix is the Phase 1 fixture generator: declarative Spec
+// values are materialized on disk via Build, and a parallel Oracle
+// computes the expected per-row + per-section + total bytes by hand —
+// independently of the reducer — so cross-checks catch any divergence
+// between the implementation and the SPEC § 6.5 attribution rules.
+//
+// AIDEV-NOTE: Oracle.Predict deliberately duplicates the SPEC § 6.5
+// Phase B algorithm in pure code, so the two implementations diverge
+// noisily if either is wrong (PHASE_1.md § 4.11).
+package testfix
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// Mode picks between disk and apparent accounting modes for predictions.
+type Mode int
+
+const (
+	ModeDisk Mode = iota
+	ModeApparent
+)
+
+// Spec is the declarative description of an on-disk fixture.
+type Spec struct {
+	// Name is a human label included in test failure messages.
+	Name string
+	// Dirs are directories to create (in addition to any implicit parents
+	// of Files/Links/Hard/Specials).
+	Dirs []DirSpec
+	// Files are regular files; bytes are written verbatim.
+	Files []FileSpec
+	// Links are symlinks pointing at Target (any string — the fixture
+	// generator doesn't validate target existence).
+	Links []LinkSpec
+	// Hard is a hardlink group: every Path entry shares the inode of the
+	// first Path, which is created as a regular file with Bytes.
+	Hard []HardSpec
+	// Specials are FIFOs (Phase 1 supports only FIFO; mkfifo is the
+	// portable unix mechanism). Skip on platforms without mkfifo.
+	Specials []SpecialSpec
+}
+
+// DirSpec creates an empty directory at Path (relative to fixture root).
+type DirSpec struct {
+	Path string
+}
+
+// FileSpec creates a regular file with Bytes contents.
+type FileSpec struct {
+	Path  string
+	Bytes []byte
+}
+
+// LinkSpec creates a symlink at Path pointing at Target. Target is used
+// verbatim (relative or absolute; not validated).
+type LinkSpec struct {
+	Path   string
+	Target string
+}
+
+// HardSpec creates the first Path as a regular file with Bytes, then
+// links every subsequent Path to that inode.
+type HardSpec struct {
+	Paths []string
+	Bytes []byte
+}
+
+// SpecialSpec creates a FIFO at Path. The mode is fixed to 0o644.
+type SpecialSpec struct {
+	Path string
+}
+
+// Built is what Spec.Build returns: the absolute on-disk root and an
+// Oracle ready for predict-vs-actual comparison.
+type Built struct {
+	Root   string
+	Oracle *Oracle
+}
+
+// Build materializes the Spec under a fresh t.TempDir and returns the
+// absolute root + an Oracle seeded with the per-entry metadata
+// (FullPath, accounting bytes in both modes, inode). Caller is
+// responsible for nothing — t.TempDir cleans up automatically.
+func (s *Spec) Build(t *testing.T) Built {
+	t.Helper()
+	root := t.TempDir()
+
+	// Materialize directories first so leaves have parents.
+	for _, d := range s.Dirs {
+		mustMkdirAll(t, filepath.Join(root, d.Path))
+	}
+
+	oracle := newOracle()
+
+	for _, f := range s.Files {
+		full := filepath.Join(root, f.Path)
+		mustMkdirAll(t, filepath.Dir(full))
+		if err := os.WriteFile(full, f.Bytes, 0o644); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+		oracle.addLeaf(full, KindFile, statLeaf(t, full))
+	}
+
+	for _, l := range s.Links {
+		full := filepath.Join(root, l.Path)
+		mustMkdirAll(t, filepath.Dir(full))
+		if err := os.Symlink(l.Target, full); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", full, l.Target, err)
+		}
+		oracle.addLeaf(full, KindSymlink, statLeaf(t, full))
+	}
+
+	for _, h := range s.Hard {
+		if len(h.Paths) == 0 {
+			continue
+		}
+		base := filepath.Join(root, h.Paths[0])
+		mustMkdirAll(t, filepath.Dir(base))
+		if err := os.WriteFile(base, h.Bytes, 0o644); err != nil {
+			t.Fatalf("write hardlink base %s: %v", base, err)
+		}
+		baseInfo := statLeaf(t, base)
+		oracle.addLeaf(base, KindFile, baseInfo)
+		for _, p := range h.Paths[1:] {
+			alt := filepath.Join(root, p)
+			mustMkdirAll(t, filepath.Dir(alt))
+			if err := os.Link(base, alt); err != nil {
+				t.Fatalf("hardlink %s -> %s: %v", alt, base, err)
+			}
+			// Same inode metadata — record under the alt path.
+			oracle.addLeaf(alt, KindFile, baseInfo)
+		}
+	}
+
+	for _, sp := range s.Specials {
+		full := filepath.Join(root, sp.Path)
+		mustMkdirAll(t, filepath.Dir(full))
+		if err := syscall.Mkfifo(full, 0o644); err != nil {
+			if isNotSupported(err) {
+				t.Skipf("mkfifo not supported on this platform: %v", err)
+			}
+			t.Fatalf("mkfifo %s: %v", full, err)
+		}
+		oracle.addLeaf(full, KindSpecial, statLeaf(t, full))
+	}
+
+	// Walk root to discover every dir (explicit + implicit) so the
+	// oracle's section roll-up has all the self-bytes.
+	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			oracle.addDir(path, statDir(t, path))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk fixture: %v", err)
+	}
+
+	return Built{Root: root, Oracle: oracle}
+}
+
+// ExpectedScenario is the oracle's per-scenario prediction.
+type ExpectedScenario struct {
+	Sections []ExpectedSection
+	Totals   ExpectedTotals
+}
+
+// ExpectedSection mirrors a render.jsonSection / a flat section, with the
+// types testfix-local so testfix doesn't import render.
+type ExpectedSection struct {
+	Operand      string
+	Path         string
+	Kind         string
+	Bytes        int64
+	Files        int64
+	OwnBytes     int64
+	AttributedTo string // operand string of winner, or "" if -1
+	Rows         []ExpectedRow
+}
+
+// ExpectedRow is one direct-child entry of a section, post-sort.
+type ExpectedRow struct {
+	Path     string
+	Kind     string
+	Bytes    int64
+	Files    int64
+	OwnBytes int64
+}
+
+// ExpectedTotals mirrors the JSON totals object.
+type ExpectedTotals struct {
+	Bytes             int64
+	Files             int64
+	Dirs              int64
+	SkippedUnreadable int64
+	OtherErrors       int64
+}
+
+// Kind constants — local aliases so test code doesn't import model just
+// for these.
+const (
+	KindFile    = "file"
+	KindDir     = "dir"
+	KindSymlink = "symlink"
+	KindSpecial = "special"
+)
+
+// Oracle precomputes per-operand expectations independently of the
+// reducer.
+type Oracle struct {
+	// leaves is keyed by absolute path. For hardlinks, multiple paths
+	// share the same metadata pointer (same dev+ino).
+	leaves map[string]*leafEntry
+	// dirs is keyed by absolute path.
+	dirs map[string]*dirEntry
+}
+
+type leafEntry struct {
+	Path string
+	Kind string
+	Dev  uint64
+	Ino  uint64
+	Disk int64 // st_blocks * 512
+	Size int64 // st_size
+}
+
+type dirEntry struct {
+	Path string
+	Dev  uint64
+	Ino  uint64
+	Disk int64 // st_blocks * 512
+}
+
+func newOracle() *Oracle {
+	return &Oracle{
+		leaves: make(map[string]*leafEntry),
+		dirs:   make(map[string]*dirEntry),
+	}
+}
+
+func (o *Oracle) addLeaf(path, kind string, info leafInfo) {
+	o.leaves[path] = &leafEntry{
+		Path: path,
+		Kind: kind,
+		Dev:  info.Dev,
+		Ino:  info.Ino,
+		Disk: info.Blocks * 512,
+		Size: info.Size,
+	}
+}
+
+func (o *Oracle) addDir(path string, info dirInfo) {
+	o.dirs[path] = &dirEntry{
+		Path: path,
+		Dev:  info.Dev,
+		Ino:  info.Ino,
+		Disk: info.Blocks * 512,
+	}
+}
+
+// Predict returns the expected scenario for `dude <operands>` in mode.
+// Computes per-leaf and per-dir lex-(path, RootIdx) attribution by
+// hand, then rolls each section up post-order.
+func (o *Oracle) Predict(operands []string, mode Mode) *ExpectedScenario {
+	// 1. Resolve operand strings to absolute paths and stat-based kinds.
+	type opCtx struct {
+		Operand string
+		Path    string
+		Kind    string
+	}
+	opCtxs := make([]opCtx, len(operands))
+	for i, op := range operands {
+		abs, err := filepath.Abs(op)
+		if err != nil {
+			panic(fmt.Sprintf("oracle: Abs(%q): %v", op, err))
+		}
+		abs = filepath.Clean(abs)
+		k := KindDir
+		if _, isDir := o.dirs[abs]; !isDir {
+			if l, ok := o.leaves[abs]; ok {
+				k = l.Kind
+			}
+		}
+		opCtxs[i] = opCtx{Operand: op, Path: abs, Kind: k}
+	}
+
+	// 2. For each operand, simulate a walk: produce a set of dir-paths
+	// reachable from this operand and the set of leaves reachable.
+	dirSightings := make(map[string][]sighting) // key: dirPath; value: sightings (one per operand that walks it)
+	leafSightings := make(map[string][]sighting)
+
+	// For dir roots, walk subtree. For non-dir roots, just record the leaf.
+	for i, oc := range opCtxs {
+		if oc.Kind != KindDir {
+			leafSightings[oc.Path] = append(leafSightings[oc.Path], sighting{opIdx: i, path: oc.Path})
+			continue
+		}
+		// Walk all dirs under oc.Path that appear in o.dirs.
+		for dp := range o.dirs {
+			if isUnder(dp, oc.Path) {
+				dirSightings[dp] = append(dirSightings[dp], sighting{opIdx: i, path: dp})
+			}
+		}
+		// Walk all leaves under oc.Path.
+		for lp := range o.leaves {
+			if isUnder(lp, oc.Path) {
+				leafSightings[lp] = append(leafSightings[lp], sighting{opIdx: i, path: lp})
+			}
+		}
+	}
+
+	// 3. For each dir-inode, find the lex-min owner sighting.
+	// Group by (dev, ino).
+	dirInodeOwners := make(map[devIno]sighting)   // key: (dev,ino); value: lex-min sighting
+	dirInodeAllPaths := make(map[devIno][]string) // for hard-linked dirs (unlikely)
+	for path, sights := range dirSightings {
+		di := devIno{o.dirs[path].Dev, o.dirs[path].Ino}
+		dirInodeAllPaths[di] = append(dirInodeAllPaths[di], path)
+		for _, s := range sights {
+			cur, ok := dirInodeOwners[di]
+			if !ok || sLess(s.path, s.opIdx, cur.path, cur.opIdx) {
+				dirInodeOwners[di] = s
+			}
+		}
+	}
+
+	// 4. For each leaf-inode (same path may share inode across operands /
+	// hardlinks), find lex-min owner sighting.
+	leafInodeOwners := make(map[devIno]sighting)
+	leafInodeBytes := make(map[devIno]int64)
+	for path, sights := range leafSightings {
+		l := o.leaves[path]
+		di := devIno{l.Dev, l.Ino}
+		leafInodeBytes[di] = leafBytesOf(l, mode)
+		for _, s := range sights {
+			cur, ok := leafInodeOwners[di]
+			if !ok || sLess(s.path, s.opIdx, cur.path, cur.opIdx) {
+				leafInodeOwners[di] = s
+			}
+		}
+	}
+
+	// 5. Determine each section's OwnBytes, OwnFiles, and AttributedTo.
+	type rowMeta struct {
+		Path     string
+		Kind     string
+		Bytes    int64
+		Files    int64
+		OwnBytes int64
+	}
+	type sectionStat struct {
+		OwnBytes     int64
+		OwnFiles     int64
+		AttributedTo string
+		ChildDirs    map[string]int64 // direct child dir path → rolled bytes (computed later)
+		ChildLeaves  map[string]rowMeta
+		// All dirs/leaves reachable from this section's operand, for rollup.
+		DirsInSection   []string
+		LeavesInSection []string
+	}
+	sectionStats := make([]sectionStat, len(opCtxs))
+	for i := range sectionStats {
+		sectionStats[i].ChildDirs = make(map[string]int64)
+		sectionStats[i].ChildLeaves = make(map[string]rowMeta)
+	}
+
+	// Walk dirSightings and leafSightings again to attribute.
+	for path, sights := range dirSightings {
+		l := o.dirs[path]
+		di := devIno{l.Dev, l.Ino}
+		ownerSighting := dirInodeOwners[di]
+		ownerSelf := dirSelfBytesOf(l, mode)
+		for _, s := range sights {
+			if s.opIdx == ownerSighting.opIdx {
+				// This operand owns this dir-inode's self-bytes.
+				if s.path == ownerSighting.path {
+					// (For hard-linked dirs we'd need the path tiebreak,
+					// but dir hardlinks don't exist in practice.)
+					sectionStats[s.opIdx].OwnBytes += ownerSelf
+				}
+			}
+			sectionStats[s.opIdx].DirsInSection = append(sectionStats[s.opIdx].DirsInSection, path)
+		}
+	}
+	for path, sights := range leafSightings {
+		l := o.leaves[path]
+		di := devIno{l.Dev, l.Ino}
+		ownerSighting := leafInodeOwners[di]
+		bytes := leafBytesOf(l, mode)
+		for _, s := range sights {
+			isOwner := s.opIdx == ownerSighting.opIdx && s.path == ownerSighting.path
+			rowBytes := int64(0)
+			rowFiles := int64(0)
+			if isOwner {
+				rowBytes = bytes
+				rowFiles = 1
+				sectionStats[s.opIdx].OwnBytes += bytes
+				sectionStats[s.opIdx].OwnFiles++
+			}
+			// Record the row for the section it belongs to.
+			// For dir-operand sections, leaves attach to their direct dir
+			// parent (if that dir is the operand root, attach as direct
+			// child; else they roll up into a child dir). Phase 1 flat
+			// output only shows depth-1 children of the operand root.
+			oc := opCtxs[s.opIdx]
+			if oc.Kind == KindDir {
+				// Determine which "direct child of the operand root"
+				// owns this leaf: if leaf is directly in the operand
+				// dir, it's a direct leaf row. Otherwise it's under
+				// some subdir.
+				parent := filepath.Dir(path)
+				if parent == oc.Path {
+					sectionStats[s.opIdx].ChildLeaves[path] = rowMeta{
+						Path: path, Kind: l.Kind, Bytes: rowBytes, Files: rowFiles, OwnBytes: rowBytes,
+					}
+				}
+			} else {
+				// Non-dir operand: the leaf IS the section.
+				sectionStats[s.opIdx].ChildLeaves[path] = rowMeta{
+					Path: path, Kind: l.Kind, Bytes: rowBytes, Files: rowFiles, OwnBytes: rowBytes,
+				}
+			}
+			sectionStats[s.opIdx].LeavesInSection = append(sectionStats[s.opIdx].LeavesInSection, path)
+		}
+	}
+
+	// 6. Compute section rollups (Bytes + Files for the section as a whole).
+	totalBytes := int64(0)
+	totalFiles := int64(0)
+	totalDirs := int64(0)
+
+	// To compute rollup, sum: for every dir in DirsInSection, the
+	// SelfBytes attributed to this operand; for every leaf, the Bytes
+	// attributed.
+	for i, ss := range sectionStats {
+		bytes := int64(0)
+		files := int64(0)
+
+		// Dirs that this operand owns.
+		dirsOwned := make(map[string]bool)
+		for _, dpath := range ss.DirsInSection {
+			di := devIno{o.dirs[dpath].Dev, o.dirs[dpath].Ino}
+			ownerSighting := dirInodeOwners[di]
+			if ownerSighting.opIdx == i && ownerSighting.path == dpath {
+				dirsOwned[dpath] = true
+				bytes += dirSelfBytesOf(o.dirs[dpath], mode)
+			}
+		}
+		// Leaves that this operand owns.
+		for _, lpath := range ss.LeavesInSection {
+			di := devIno{o.leaves[lpath].Dev, o.leaves[lpath].Ino}
+			ownerSighting := leafInodeOwners[di]
+			if ownerSighting.opIdx == i && ownerSighting.path == lpath {
+				bytes += leafBytesOf(o.leaves[lpath], mode)
+				files++
+			}
+		}
+		sectionStats[i].OwnBytes = bytes // we'll repurpose OwnBytes here as section Bytes — see below
+		_ = ss                           // shadowed
+		sectionStats[i].OwnFiles = files
+		totalBytes += bytes
+		totalFiles += files
+
+		// Dir count: dirs in this section's DirsInSection that this
+		// operand owns. But the run-wide dir count counts each walked dir
+		// once. Approximation for Phase 1: count distinct dirs in
+		// DirsInSection (de-duped via per-walk sighting model).
+	}
+
+	// Total dirs: count each dir that's reachable via at least one
+	// walked operand, ONCE per walk (i.e. sum of sightings).
+	for _, sights := range dirSightings {
+		totalDirs += int64(len(sights))
+	}
+
+	// 7. Build sections.
+	sections := make([]ExpectedSection, len(opCtxs))
+	for i, oc := range opCtxs {
+		ss := sectionStats[i]
+
+		// Find children: for dir operand, direct-child dirs that the
+		// reducer would render (any dir whose parent == operand path).
+		var childDirs []ExpectedRow
+		if oc.Kind == KindDir {
+			for dpath := range o.dirs {
+				if filepath.Dir(dpath) == oc.Path && dpath != oc.Path {
+					// Compute child's rolled-up bytes (its subtree's
+					// total attributable to THIS operand).
+					childBytes, childFiles := rollupSubtree(o, dpath, i, dirInodeOwners, leafInodeOwners, mode)
+					childDirs = append(childDirs, ExpectedRow{
+						Path: dpath, Kind: KindDir,
+						Bytes: childBytes, Files: childFiles,
+					})
+				}
+			}
+		}
+		var childLeaves []ExpectedRow
+		for _, rm := range ss.ChildLeaves {
+			childLeaves = append(childLeaves, ExpectedRow(rm))
+		}
+
+		rows := append(childDirs, childLeaves...)
+		// Sort: bytes desc, then path asc.
+		sort.SliceStable(rows, func(a, b int) bool {
+			if rows[a].Bytes != rows[b].Bytes {
+				return rows[a].Bytes > rows[b].Bytes
+			}
+			return rows[a].Path < rows[b].Path
+		})
+
+		// AttributedTo: lex-min owner of this operand's root inode.
+		var attributedTo string
+		switch oc.Kind {
+		case KindDir:
+			if l, ok := o.dirs[oc.Path]; ok {
+				di := devIno{l.Dev, l.Ino}
+				owner := dirInodeOwners[di]
+				if owner.opIdx != i {
+					attributedTo = operands[owner.opIdx]
+				}
+			}
+		case KindFile, KindSymlink, KindSpecial:
+			if l, ok := o.leaves[oc.Path]; ok {
+				di := devIno{l.Dev, l.Ino}
+				owner := leafInodeOwners[di]
+				if owner.opIdx != i {
+					attributedTo = operands[owner.opIdx]
+				}
+			}
+		}
+
+		sections[i] = ExpectedSection{
+			Operand:      oc.Operand,
+			Path:         oc.Path,
+			Kind:         oc.Kind,
+			Bytes:        ss.OwnBytes, // populated above as section rollup
+			Files:        ss.OwnFiles,
+			OwnBytes:     ss.OwnBytes, // for non-dir operands, owner OwnBytes == Bytes
+			AttributedTo: attributedTo,
+			Rows:         rows,
+		}
+	}
+
+	return &ExpectedScenario{
+		Sections: sections,
+		Totals: ExpectedTotals{
+			Bytes: totalBytes,
+			Files: totalFiles,
+			Dirs:  totalDirs,
+		},
+	}
+}
+
+// rollupSubtree computes the rolled-up (Bytes, Files) for `path` and all
+// its descendants, attributing only contributions owned by operand `opIdx`.
+func rollupSubtree(o *Oracle, path string, opIdx int, dirOwners map[devIno]sighting, leafOwners map[devIno]sighting, mode Mode) (int64, int64) {
+	var bytes, files int64
+	// Self-bytes for this dir if owned.
+	if d, ok := o.dirs[path]; ok {
+		di := devIno{d.Dev, d.Ino}
+		owner := dirOwners[di]
+		if owner.opIdx == opIdx && owner.path == path {
+			bytes += dirSelfBytesOf(d, mode)
+		}
+		// Children: dirs under this path, leaves under this path.
+		for dp := range o.dirs {
+			if dp != path && filepath.Dir(dp) == path {
+				cb, cf := rollupSubtree(o, dp, opIdx, dirOwners, leafOwners, mode)
+				bytes += cb
+				files += cf
+			}
+		}
+		for lp := range o.leaves {
+			if filepath.Dir(lp) == path {
+				ll := o.leaves[lp]
+				ldi := devIno{ll.Dev, ll.Ino}
+				owner := leafOwners[ldi]
+				if owner.opIdx == opIdx && owner.path == lp {
+					bytes += leafBytesOf(ll, mode)
+					files++
+				}
+			}
+		}
+	}
+	return bytes, files
+}
+
+func sLess(pa string, ia int, pb string, ib int) bool {
+	if pa != pb {
+		return pa < pb
+	}
+	return ia < ib
+}
+
+func isUnder(path, root string) bool {
+	if path == root {
+		return true
+	}
+	// Avoid /foo matching /foobar.
+	return strings.HasPrefix(path, root+string(filepath.Separator))
+}
+
+type devIno struct {
+	Dev uint64
+	Ino uint64
+}
+
+// sighting names which operand (opIdx) saw a path; used by Predict's
+// argmin to pick the lex-min owner per (dev, ino).
+type sighting struct {
+	opIdx int
+	path  string
+}
+
+func dirSelfBytesOf(d *dirEntry, mode Mode) int64 {
+	if mode == ModeApparent {
+		return 0
+	}
+	return d.Disk
+}
+
+func leafBytesOf(l *leafEntry, mode Mode) int64 {
+	switch mode {
+	case ModeApparent:
+		switch l.Kind {
+		case KindSpecial:
+			return 0
+		default:
+			return l.Size
+		}
+	default:
+		return l.Disk
+	}
+}
+
+type leafInfo struct {
+	Dev    uint64
+	Ino    uint64
+	Blocks int64
+	Size   int64
+}
+
+type dirInfo struct {
+	Dev    uint64
+	Ino    uint64
+	Blocks int64
+}
+
+func statLeaf(t *testing.T, path string) leafInfo {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+	s, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("non-syscall.Stat_t on %s", path)
+	}
+	return leafInfo{
+		Dev:    uint64(s.Dev),
+		Ino:    s.Ino,
+		Blocks: int64(s.Blocks),
+		Size:   fi.Size(),
+	}
+}
+
+func statDir(t *testing.T, path string) dirInfo {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat dir %s: %v", path, err)
+	}
+	s, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("non-syscall.Stat_t on %s", path)
+	}
+	return dirInfo{
+		Dev:    uint64(s.Dev),
+		Ino:    s.Ino,
+		Blocks: int64(s.Blocks),
+	}
+}
+
+func mustMkdirAll(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+}
+
+func isNotSupported(err error) bool {
+	return err == syscall.EOPNOTSUPP || err == syscall.ENOSYS || err == syscall.EPERM
+}
+
+// ----------------------------------------------------------------------
+// Standard fixtures (PHASE_1.md § 4.11).
+// ----------------------------------------------------------------------
+
+// NewSmallFlatTree: 5 files in one dir, no hardlinks, no symlinks.
+func NewSmallFlatTree() *Spec {
+	return &Spec{
+		Name: "SmallFlatTree",
+		Files: []FileSpec{
+			{Path: "a", Bytes: []byte("aaaaa")},
+			{Path: "b", Bytes: []byte("bb")},
+			{Path: "c", Bytes: []byte("cccccccc")},
+			{Path: "d", Bytes: nil},
+			{Path: "e", Bytes: []byte("ee")},
+		},
+	}
+}
+
+// NewHardlinkAcrossDirs: SPEC § 6.5 Worked Example 1.
+func NewHardlinkAcrossDirs() *Spec {
+	return &Spec{
+		Name: "HardlinkAcrossDirs",
+		Dirs: []DirSpec{{Path: "a"}, {Path: "b"}, {Path: "c"}},
+		Hard: []HardSpec{
+			{Paths: []string{"a/f", "b/f"}, Bytes: []byte("hello world hardlink")},
+		},
+		Files: []FileSpec{
+			{Path: "c/g", Bytes: []byte("regular file")},
+		},
+	}
+}
+
+// NewOverlappingFileOperand: Worked Example 2. Operands [`.`, `SPEC.md`].
+func NewOverlappingFileOperand() *Spec {
+	return &Spec{
+		Name: "OverlappingFileOperand",
+		Files: []FileSpec{
+			{Path: "SPEC.md", Bytes: []byte("# fake spec\nhello world")},
+			{Path: "other.txt", Bytes: []byte("other content")},
+		},
+	}
+}
+
+// NewOverlappingDirOperands: Worked Example 3. Operands [`/r`, `/r/sub`].
+func NewOverlappingDirOperands() *Spec {
+	return &Spec{
+		Name: "OverlappingDirOperands",
+		Dirs: []DirSpec{{Path: "sub"}},
+		Files: []FileSpec{
+			{Path: "sub/a", Bytes: []byte("a-contents")},
+		},
+	}
+}
+
+// NewEmptyTree: a single empty root dir.
+func NewEmptyTree() *Spec {
+	return &Spec{Name: "EmptyTree"}
+}
+
+// NewFileAsOperand: just one regular file, used as a non-dir root operand.
+func NewFileAsOperand() *Spec {
+	return &Spec{
+		Name:  "FileAsOperand",
+		Files: []FileSpec{{Path: "f.txt", Bytes: []byte("file contents")}},
+	}
+}
