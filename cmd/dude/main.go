@@ -172,6 +172,9 @@ func runDude(args []string, out outputs) error {
 	// Step 8: per-operand dispatch.
 	walker := stdlib.NewWalker()
 	walker.SetPermReporter(cw.ReportPerm)
+	walker.SetVerboseLogger(func(path string, err error) {
+		cw.ReportVerbose("walk error: %s: %v", path, err)
+	})
 	for _, rd := range roots {
 		if ctx.Err() != nil {
 			break // SIGINT received; don't start more operands.
@@ -219,7 +222,10 @@ func runDude(args []string, out outputs) error {
 	}
 
 	// Step 12.2: SIGINT → exit 2 (after rendering partial output).
-	if result.Interrupted {
+	// Check BOTH result.Interrupted (cancellation during Phase A) AND
+	// ctx.Err() (cancellation arriving between Phase A and end of render
+	// — reducer's snapshot would be false in that window).
+	if result.Interrupted || errors.Is(ctx.Err(), context.Canceled) {
 		return &exitCodeError{code: 2, err: errors.New("interrupted")}
 	}
 	return nil

@@ -534,6 +534,46 @@ func TestWalkerInjected_OpenEACCESNonRoot(t *testing.T) {
 	}
 }
 
+// TestWalkerVerboseLoggerCalledForNonPerm: the verbose logger fires for
+// ENOENT and Other errors (PHASE_1.md § 4.10 / SPEC § 6.9 --verbose
+// contract). EACCES uses the perm sentinel path, not the verbose logger.
+func TestWalkerVerboseLoggerCalledForNonPerm(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/parent"
+	vanished := "/parent/vanished"
+	other := "/parent/other"
+	f := &fakeFS{
+		openErr: map[string]error{
+			vanished: syscall.ENOENT,
+			other:    syscall.EIO,
+		},
+		dirContents: map[string][]fakeEntry{
+			parent: {
+				{name: "vanished", mode: fs.ModeDir},
+				{name: "other", mode: fs.ModeDir},
+			},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			vanished: &fakeFileInfo{name: "vanished", mode: fs.ModeDir | 0o755,
+				statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 100, Nlink: fakeNlink(2), Blocks: 8}},
+			other: &fakeFileInfo{name: "other", mode: fs.ModeDir | 0o755,
+				statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 101, Nlink: fakeNlink(2), Blocks: 8}},
+		},
+	}
+	var verboseCalls []string
+	w := newWalkerWithSource(f)
+	w.SetVerboseLogger(func(path string, _ error) { verboseCalls = append(verboseCalls, path) })
+
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	_, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(verboseCalls) != 2 {
+		t.Fatalf("verbose logger called %d times; want 2 (ENOENT + EIO)", len(verboseCalls))
+	}
+}
+
 func TestWalkerInjected_OpenENOENTNonRoot(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	parent := "/parent"

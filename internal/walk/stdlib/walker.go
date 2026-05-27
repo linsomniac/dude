@@ -25,8 +25,9 @@ const readDirBatchSize = 4096
 //
 // The zero value is not ready; use NewWalker.
 type Walker struct {
-	src  dirSource
-	perm func(path string) // optional: first-EACCES sentinel hook (SPEC § 6.9)
+	src     dirSource
+	perm    func(path string)            // optional: first-EACCES sentinel hook (SPEC § 6.9)
+	verbose func(path string, err error) // optional: per-path verbose logger for non-perm errors (SPEC § 10, --verbose)
 }
 
 // NewWalker returns a Walker that uses real OS syscalls.
@@ -47,6 +48,15 @@ func newWalkerWithSource(src dirSource) *Walker {
 // called). Safe to leave nil — tests do.
 func (w *Walker) SetPermReporter(perm func(path string)) {
 	w.perm = perm
+}
+
+// SetVerboseLogger installs a per-path logger called for non-permission
+// walk errors (ENOENT mid-walk, other I/O). The CLI wires it to a closure
+// that routes through ConsoleWriter.ReportVerbose — under --verbose every
+// disappeared / I/O-errored entry is logged. EACCES does NOT go here; it
+// already has the perm sentinel + per-path verbose path. Safe to leave nil.
+func (w *Walker) SetVerboseLogger(verbose func(path string, err error)) {
+	w.verbose = verbose
 }
 
 // WalkRoot drains a single root operand into the sink. The caller owns and
@@ -273,8 +283,14 @@ func (w *Walker) handleOpenErr(walkCtx context.Context, coord *coordinator, sink
 		}
 	case isNotExist:
 		errs.NotFound++
+		if w.verbose != nil {
+			w.verbose(job.Path, openErr)
+		}
 	default:
 		errs.Other++
+		if w.verbose != nil {
+			w.verbose(job.Path, openErr)
+		}
 	}
 
 	batch := model.DirBatch{
@@ -308,8 +324,14 @@ func (w *Walker) handleReaddirErr(walkCtx context.Context, coord *coordinator, s
 		}
 	case errors.Is(readErr, syscall.ENOENT) || errors.Is(readErr, fs.ErrNotExist):
 		runningErrs.NotFound++
+		if w.verbose != nil {
+			w.verbose(job.Path, readErr)
+		}
 	default:
 		runningErrs.Other++
+		if w.verbose != nil {
+			w.verbose(job.Path, readErr)
+		}
 	}
 
 	if isRoot {
@@ -345,8 +367,14 @@ func (w *Walker) classifyMetadataErr(path string, err error, errs *model.ErrCoun
 		}
 	case errors.Is(err, syscall.ENOENT) || errors.Is(err, fs.ErrNotExist):
 		errs.NotFound++
+		if w.verbose != nil {
+			w.verbose(path, err)
+		}
 	default:
 		errs.Other++
+		if w.verbose != nil {
+			w.verbose(path, err)
+		}
 	}
 }
 
