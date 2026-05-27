@@ -1,6 +1,6 @@
 //go:build linux
 
-package linux
+package lxshared
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// getdentsBufSize is the per-worker dirent buffer size in bytes. 64 KiB
+// GetdentsBufSize is the per-worker dirent buffer size in bytes. 64 KiB
 // balances syscall overhead (larger buffers -> fewer getdents calls per
 // dir) against working-set pressure (smaller buffers -> better cache
 // residency). At ~280 bytes per dirent (worst case: 255-char d_name +
@@ -23,7 +23,7 @@ import (
 // allocated once per worker (workers live for one WalkRoot call). Go's
 // escape analysis decides whether it ends up on the stack or heap; the
 // contract here is "once-per-worker," not "on the stack."
-const getdentsBufSize = 64 << 10
+const GetdentsBufSize = 64 << 10
 
 // linux_dirent64 layout (man 2 getdents64):
 //
@@ -37,59 +37,72 @@ const getdentsBufSize = 64 << 10
 //
 //	DT_UNKNOWN=0  DT_FIFO=1  DT_CHR=2  DT_DIR=4
 //	DT_BLK=6      DT_REG=8   DT_LNK=10 DT_SOCK=12 DT_WHT=14
-const direntPrefixSize = 19 // 8+8+2+1
+const DirentPrefixSize = 19 // 8+8+2+1
 
-// dirent is the parsed view of one record from getdents64's buffer.
+// Dirent is the parsed view of one record from getdents64's buffer.
 // Names point INTO the caller's buffer (no copy); callers that need a
-// stable string must allocate (`string(dirent.Name)`). The walker does
+// stable string must allocate (`string(Dirent.Name)`). The walker does
 // this exactly once per accounted entry, at Entry construction time.
-type dirent struct {
+type Dirent struct {
 	Ino  uint64
 	Type uint8
 	Name []byte // null-stripped, points into getdents buffer
 }
 
-// parseDirents walks the buffer filled by unix.Getdents and yields one
-// dirent at a time. `n` is the count returned by Getdents (bytes
-// consumed). `yield` returns false to stop early (cancellation).
+// ParseDirents walks the buffer filled by unix.Getdents and yields one
+// Dirent at a time. `n` is the count returned by Getdents (bytes
+// consumed). `yield` returns false to stop early (e.g. cancellation,
+// or per-batch-cap for batched callers).
 //
-// Returns the number of records yielded, or an error if a malformed
-// record is encountered (d_reclen == 0, d_reclen < direntPrefixSize,
-// d_reclen % 8 != 0, or d_reclen would extend past `n`).
+// Returns:
+//   - records: the number of records yielded (excludes "." / "..").
+//   - bytesConsumed: the offset into buf immediately after the last
+//     yielded record (or after the last "."/".." filter). Callers that
+//     want to resume parsing call again with buf[bytesConsumed:n].
+//   - err: a parser error (malformed dirent), or nil. On yield-false,
+//     err is nil (NOT io.EOF — Phase 5 M1 redesign removed the EOF
+//     sentinel because "caller asked to stop" is not an end-of-input
+//     condition).
 //
 // Endianness: getdents64 writes native-endian scalars (the syscall is
 // kernel-internal struct copy — no on-wire conversion). Use
 // binary.NativeEndian so the parser works on ppc64 / s390x alongside
 // the more common amd64 / arm64.
-func parseDirents(buf []byte, n int, yield func(d dirent) bool) (int, error) {
+//
+// AIDEV-NOTE: Phase 5 M1 changed the signature from
+// `(int, error)` returning io.EOF on yield-false to
+// `(int, int, error)` returning nil on yield-false. The uring walker
+// (internal/walk/uring) needs bytesConsumed to resume parsing within
+// one getdents buffer across multiple 256-entry batches; the linux
+// walker just discards the extra return.
+func ParseDirents(buf []byte, n int, yield func(d Dirent) bool) (records, bytesConsumed int, err error) {
 	if n <= 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if n > len(buf) {
-		return 0, errors.New("getdents returned more bytes than buffer holds")
+		return 0, 0, errors.New("getdents returned more bytes than buffer holds")
 	}
-	var count int
 	offset := 0
 	for offset < n {
-		if n-offset < direntPrefixSize {
-			return count, errors.New("dirent truncated: not enough bytes for fixed prefix")
+		if n-offset < DirentPrefixSize {
+			return records, offset, errors.New("dirent truncated: not enough bytes for fixed prefix")
 		}
 		// d_reclen is at offset 16 (after d_ino[0..8) and d_off[8..16)).
 		reclen := binary.NativeEndian.Uint16(buf[offset+16 : offset+18])
 		if reclen == 0 {
-			return count, errors.New("dirent has zero d_reclen (would loop forever)")
+			return records, offset, errors.New("dirent has zero d_reclen (would loop forever)")
 		}
-		if int(reclen) < direntPrefixSize {
-			return count, errors.New("dirent d_reclen smaller than fixed prefix")
+		if int(reclen) < DirentPrefixSize {
+			return records, offset, errors.New("dirent d_reclen smaller than fixed prefix")
 		}
 		if reclen%8 != 0 {
 			// linux_dirent64 is padded to 8-byte alignment by the kernel
 			// (see fs/readdir.c filldir64). A reclen that isn't a
 			// multiple of 8 means the buffer is corrupt.
-			return count, errors.New("dirent d_reclen not 8-byte aligned")
+			return records, offset, errors.New("dirent d_reclen not 8-byte aligned")
 		}
 		if offset+int(reclen) > n {
-			return count, errors.New("dirent d_reclen would extend past buffer")
+			return records, offset, errors.New("dirent d_reclen would extend past buffer")
 		}
 		ino := binary.NativeEndian.Uint64(buf[offset : offset+8])
 		dtype := buf[offset+18]
@@ -109,7 +122,7 @@ func parseDirents(buf []byte, n int, yield func(d dirent) bool) (int, error) {
 			}
 		}
 		if terminator < 0 {
-			return count, errors.New("dirent d_name has no null terminator")
+			return records, offset, errors.New("dirent d_name has no null terminator")
 		}
 		nameBytes = nameBytes[:terminator]
 		// Skip "." and ".." — they're emitted by the kernel and must
@@ -119,14 +132,19 @@ func parseDirents(buf []byte, n int, yield func(d dirent) bool) (int, error) {
 			offset += int(reclen)
 			continue
 		}
-		d := dirent{Ino: ino, Type: dtype, Name: nameBytes}
+		d := Dirent{Ino: ino, Type: dtype, Name: nameBytes}
 		if !yield(d) {
-			return count, io.EOF // caller-requested stop; not an error
+			// Caller-requested stop. bytesConsumed reports the offset
+			// at the START of this record (not after it) — the record
+			// has been parsed but NOT delivered to the caller, so the
+			// next ParseDirents call on buf[bytesConsumed:n] re-parses
+			// it and re-yields. Phase 5 M1: no io.EOF sentinel.
+			return records, offset, nil
 		}
-		count++
+		records++
 		offset += int(reclen)
 	}
-	return count, nil
+	return records, offset, nil
 }
 
 func isDotOrDotDot(name []byte) bool {
@@ -140,7 +158,7 @@ func isDotOrDotDot(name []byte) bool {
 	}
 }
 
-// readDirents wraps unix.Getdents with EINTR retry. On EOF (Getdents
+// ReadDirents wraps unix.Getdents with EINTR retry. On EOF (Getdents
 // returns 0), returns (0, io.EOF). Other errors propagate unchanged.
 //
 // The walkCtx parameter lets us bail out on cancellation BETWEEN EINTR
@@ -148,10 +166,10 @@ func isDotOrDotDot(name []byte) bool {
 // back into the blocking syscall instead of returning to the worker's
 // context check (PHASE_4.md codex M2 finding 2).
 //
-// Test seam: workerLoop calls readDirentsFn (defaults to readDirents).
+// Test seam: workers call ReadDirentsFn (defaults to ReadDirents).
 // Tests inject malformed buffers or specific errors by swapping
-// readDirentsFn for one test, then restoring it (always via t.Cleanup).
-func readDirents(walkCtx context.Context, fd int, buf []byte) (int, error) {
+// ReadDirentsFn for one test, then restoring it (always via t.Cleanup).
+func ReadDirents(walkCtx context.Context, fd int, buf []byte) (int, error) {
 	for {
 		n, err := unix.Getdents(fd, buf)
 		if err == nil && n == 0 {
@@ -167,8 +185,7 @@ func readDirents(walkCtx context.Context, fd int, buf []byte) (int, error) {
 	}
 }
 
-// readDirentsFn is the function the walker actually calls. Production
-// uses readDirents; tests can override (see walker_edge_test.go's
-// malformed-dirent injection). The variable is package-private —
-// production code outside this package cannot reach it.
-var readDirentsFn = readDirents
+// ReadDirentsFn is the function the walkers actually call. Production
+// uses ReadDirents; tests can override (see linux/walker_edge_test.go's
+// malformed-dirent injection).
+var ReadDirentsFn = ReadDirents

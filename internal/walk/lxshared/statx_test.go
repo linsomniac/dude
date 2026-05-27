@@ -1,6 +1,6 @@
 //go:build linux
 
-package linux
+package lxshared
 
 import (
 	"errors"
@@ -18,37 +18,37 @@ import (
 // update this constant and the test together.
 func TestStatxMaskShape(t *testing.T) {
 	wantMask := uint32(unix.STATX_TYPE | unix.STATX_MODE | unix.STATX_NLINK | unix.STATX_INO | unix.STATX_SIZE | unix.STATX_BLOCKS)
-	if statxMask != wantMask {
-		t.Fatalf("statxMask = %#x; want %#x", statxMask, wantMask)
+	if StatxMask != wantMask {
+		t.Fatalf("StatxMask = %#x; want %#x", StatxMask, wantMask)
 	}
 	wantRequired := uint32(unix.STATX_TYPE | unix.STATX_MODE | unix.STATX_INO | unix.STATX_SIZE | unix.STATX_BLOCKS)
-	if requiredStatxFields != wantRequired {
-		t.Fatalf("requiredStatxFields = %#x; want %#x", requiredStatxFields, wantRequired)
+	if RequiredStatxFields != wantRequired {
+		t.Fatalf("RequiredStatxFields = %#x; want %#x", RequiredStatxFields, wantRequired)
 	}
 }
 
 // TestStatxFlagShape locks the flag pair. AT_STATX_SYNC_AS_STAT applies
 // to both; AT_SYMLINK_NOFOLLOW only to the no-follow variant.
 func TestStatxFlagShape(t *testing.T) {
-	if statxFlagsNoFollow != unix.AT_STATX_SYNC_AS_STAT|unix.AT_SYMLINK_NOFOLLOW {
-		t.Errorf("statxFlagsNoFollow wrong: %#x", statxFlagsNoFollow)
+	if StatxFlagsNoFollow != unix.AT_STATX_SYNC_AS_STAT|unix.AT_SYMLINK_NOFOLLOW {
+		t.Errorf("StatxFlagsNoFollow wrong: %#x", StatxFlagsNoFollow)
 	}
-	if statxFlagsFollow != unix.AT_STATX_SYNC_AS_STAT {
-		t.Errorf("statxFlagsFollow wrong: %#x", statxFlagsFollow)
+	if StatxFlagsFollow != unix.AT_STATX_SYNC_AS_STAT {
+		t.Errorf("StatxFlagsFollow wrong: %#x", StatxFlagsFollow)
 	}
 }
 
 // TestValidateStatxMaskComplete: mask containing every required bit
 // returns nil.
 func TestValidateStatxMaskComplete(t *testing.T) {
-	sx := &unix.Statx_t{Mask: requiredStatxFields}
-	if err := validateStatxMask(sx); err != nil {
+	sx := &unix.Statx_t{Mask: RequiredStatxFields}
+	if err := ValidateStatxMask(sx); err != nil {
 		t.Fatalf("err = %v; want nil", err)
 	}
 }
 
 // TestValidateStatxMaskMissing: each individual missing required bit
-// triggers errStatxIncomplete.
+// triggers ErrStatxIncomplete.
 func TestValidateStatxMaskMissing(t *testing.T) {
 	cases := []struct {
 		drop uint32
@@ -62,47 +62,41 @@ func TestValidateStatxMaskMissing(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sx := &unix.Statx_t{Mask: requiredStatxFields &^ tc.drop}
-			if err := validateStatxMask(sx); !errors.Is(err, errStatxIncomplete) {
-				t.Fatalf("missing %s: err = %v; want errStatxIncomplete", tc.name, err)
+			sx := &unix.Statx_t{Mask: RequiredStatxFields &^ tc.drop}
+			if err := ValidateStatxMask(sx); !errors.Is(err, ErrStatxIncomplete) {
+				t.Fatalf("missing %s: err = %v; want ErrStatxIncomplete", tc.name, err)
 			}
 		})
 	}
 }
 
-// TestValidateStatxMaskNlinkNotRequired: NLINK is in statxMask but NOT
-// in requiredStatxFields; dropping it is OK.
+// TestValidateStatxMaskNlinkNotRequired: NLINK is in StatxMask but NOT
+// in RequiredStatxFields; dropping it is OK.
 func TestValidateStatxMaskNlinkNotRequired(t *testing.T) {
-	sx := &unix.Statx_t{Mask: requiredStatxFields} // NLINK already not in required
-	if err := validateStatxMask(sx); err != nil {
+	sx := &unix.Statx_t{Mask: RequiredStatxFields}
+	if err := ValidateStatxMask(sx); err != nil {
 		t.Fatalf("missing NLINK should be OK: %v", err)
 	}
 }
 
-// TestStatxModeIFMT runs statxMode against each S_IFMT kind and
+// TestStatxModeIFMT runs StatxMode against each S_IFMT kind and
 // asserts the recovered fs.FileMode bits match what os.Lstat would
-// return for the same kind. Uses real fixture files under t.TempDir
-// (regular file + dir + symlink) and synthesizes the unusual kinds
-// (FIFO via mkfifo, others left as synthetic Statx_t).
+// return for the same kind.
 func TestStatxModeIFMT(t *testing.T) {
 	dir := t.TempDir()
 
-	// Regular file.
 	regPath := filepath.Join(dir, "reg")
 	if err := os.WriteFile(regPath, []byte("hi"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	// Subdir.
 	subPath := filepath.Join(dir, "sub")
 	if err := os.Mkdir(subPath, 0o755); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
-	// Symlink.
 	linkPath := filepath.Join(dir, "link")
 	if err := os.Symlink("reg", linkPath); err != nil {
 		t.Fatalf("Symlink: %v", err)
 	}
-	// FIFO (named pipe).
 	fifoPath := filepath.Join(dir, "fifo")
 	if err := unix.Mkfifo(fifoPath, 0o644); err != nil {
 		t.Fatalf("Mkfifo: %v", err)
@@ -126,16 +120,14 @@ func TestStatxModeIFMT(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var sx unix.Statx_t
-			if err := statAt(dirFD, tc.name, false, &sx); err != nil {
-				t.Fatalf("statAt: %v", err)
+			if err := StatAt(dirFD, tc.name, false, &sx); err != nil {
+				t.Fatalf("StatAt: %v", err)
 			}
-			gotMode := statxMode(&sx)
+			gotMode := StatxMode(&sx)
 			gotType := gotMode &^ fs.ModePerm
 			if gotType != tc.wantBit {
 				t.Errorf("%s: gotType=%v wantBit=%v (full mode=%v)", tc.name, gotType, tc.wantBit, gotMode)
 			}
-			// Cross-check against os.Lstat for the same entry: the
-			// resulting fs.FileMode TYPE bits must match.
 			fi, err := os.Lstat(filepath.Join(dir, tc.name))
 			if err != nil {
 				t.Fatalf("os.Lstat: %v", err)
@@ -164,15 +156,15 @@ func TestStatAtAgreesWithLstat(t *testing.T) {
 	defer unix.Close(dirFD)
 
 	var sx unix.Statx_t
-	if err := statAt(dirFD, "f", false, &sx); err != nil {
-		t.Fatalf("statAt: %v", err)
+	if err := StatAt(dirFD, "f", false, &sx); err != nil {
+		t.Fatalf("StatAt: %v", err)
 	}
-	dev, ino, nlink, blocks, ok := statInfo(&sx)
+	dev, ino, nlink, blocks, ok := StatInfo(&sx)
 	if !ok {
-		t.Fatalf("statInfo returned ok=false")
+		t.Fatalf("StatInfo returned ok=false")
 	}
 	if dev == 0 || ino == 0 {
-		t.Fatalf("statInfo: dev=%d ino=%d (want nonzero)", dev, ino)
+		t.Fatalf("StatInfo: dev=%d ino=%d (want nonzero)", dev, ino)
 	}
 	_ = nlink
 	if blocks <= 0 {
@@ -182,8 +174,6 @@ func TestStatAtAgreesWithLstat(t *testing.T) {
 		t.Fatalf("size = %d; want %d", sx.Size, len("hello world"))
 	}
 
-	// Cross-check against syscall.Lstat (the same syscall that backs
-	// os.Lstat); statx must give the same numbers.
 	var st syscall.Stat_t
 	if err := syscall.Lstat(path, &st); err != nil {
 		t.Fatalf("syscall.Lstat: %v", err)
@@ -215,19 +205,17 @@ func TestStatAtFollowVsNoFollow(t *testing.T) {
 	}
 	defer unix.Close(dirFD)
 
-	// No-follow: link is reported as a symlink.
 	var noFollow unix.Statx_t
-	if err := statAt(dirFD, "link", false, &noFollow); err != nil {
-		t.Fatalf("statAt no-follow: %v", err)
+	if err := StatAt(dirFD, "link", false, &noFollow); err != nil {
+		t.Fatalf("StatAt no-follow: %v", err)
 	}
 	if uint32(noFollow.Mode)&syscall.S_IFMT != syscall.S_IFLNK {
 		t.Errorf("no-follow: mode=%#o; want S_IFLNK", noFollow.Mode)
 	}
 
-	// Follow: link returns target (regular file).
 	var follow unix.Statx_t
-	if err := statAt(dirFD, "link", true, &follow); err != nil {
-		t.Fatalf("statAt follow: %v", err)
+	if err := StatAt(dirFD, "link", true, &follow); err != nil {
+		t.Fatalf("StatAt follow: %v", err)
 	}
 	if uint32(follow.Mode)&syscall.S_IFMT != syscall.S_IFREG {
 		t.Errorf("follow: mode=%#o; want S_IFREG", follow.Mode)
@@ -244,7 +232,7 @@ func TestStatAtENOENT(t *testing.T) {
 	defer unix.Close(dirFD)
 
 	var sx unix.Statx_t
-	err = statAt(dirFD, "no-such-entry", false, &sx)
+	err = StatAt(dirFD, "no-such-entry", false, &sx)
 	if !errors.Is(err, unix.ENOENT) {
 		t.Fatalf("err = %v; want ENOENT", err)
 	}

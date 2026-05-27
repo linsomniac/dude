@@ -17,12 +17,13 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/jafo/dude/internal/model"
+	"github.com/jafo/dude/internal/walk/lxshared"
 	"github.com/jafo/dude/internal/walk/stdlib"
 )
 
 // PHASE_4.md § 5 M4 — Linux walker error/edge coverage. These tests
 // use a mix of real filesystem fixtures (for cases the OS can produce
-// natively) and the readDirentsFn / statAtFn test seams (for cases
+// natively) and the lxshared.ReadDirentsFn / lxshared.StatAtFn test seams (for cases
 // that need controlled error injection).
 
 // TestWalkerChmod0SubdirEACCES: an unreadable subdir (chmod 0)
@@ -98,7 +99,7 @@ func TestWalkerChmod0SubdirEACCES(t *testing.T) {
 	}
 }
 
-// TestWalkerENOENTRaceViaSeam: when statAtFn returns ENOENT for a
+// TestWalkerENOENTRaceViaSeam: when lxshared.StatAtFn returns ENOENT for a
 // specific entry name (simulating a file deleted between readdir and
 // statx), classifyMetadataErr bumps NotFound++ and routes through the
 // verbose logger.
@@ -113,9 +114,9 @@ func TestWalkerENOENTRaceViaSeam(t *testing.T) {
 
 	// Test seam: when name == "racy", return ENOENT. Otherwise call
 	// the real statAt.
-	origStatAt := statAtFn
-	t.Cleanup(func() { statAtFn = origStatAt })
-	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+	origStatAt := lxshared.StatAtFn
+	t.Cleanup(func() { lxshared.StatAtFn = origStatAt })
+	lxshared.StatAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 		if name == "racy" {
 			return unix.ENOENT
 		}
@@ -166,7 +167,7 @@ func TestWalkerENOENTRaceViaSeam(t *testing.T) {
 	}
 }
 
-// TestWalkerMalformedDirentViaSeam: when readDirentsFn injects a
+// TestWalkerMalformedDirentViaSeam: when lxshared.ReadDirentsFn injects a
 // buffer with a malformed dirent on a NON-ROOT subdir, the
 // parser-failure branch in processJob routes through handleReaddirErr
 // → Other++ exactly once (no double-count) + verbose logger. The
@@ -195,21 +196,21 @@ func TestWalkerMalformedDirentViaSeam(t *testing.T) {
 	// Use an atomic counter that fires the malformed buffer on the
 	// 2nd opener (the subdir). The 1st opener (root) sees normal
 	// kernel results.
-	origRead := readDirentsFn
-	t.Cleanup(func() { readDirentsFn = origRead })
+	origRead := lxshared.ReadDirentsFn
+	t.Cleanup(func() { lxshared.ReadDirentsFn = origRead })
 	calls := atomic.Int64{}
 	subFinishedSwap := atomic.Bool{}
-	readDirentsFn = func(walkCtx context.Context, fd int, buf []byte) (int, error) {
+	lxshared.ReadDirentsFn = func(walkCtx context.Context, fd int, buf []byte) (int, error) {
 		n := calls.Add(1)
 		if n == 1 {
 			// Root's first readdir: real syscall. Returns the
 			// "sub" dirent and EOF.
-			return readDirents(walkCtx, fd, buf)
+			return lxshared.ReadDirents(walkCtx, fd, buf)
 		}
 		if n == 2 {
 			// Root's second readdir (after consuming the dirent
 			// returned above): real EOF.
-			return readDirents(walkCtx, fd, buf)
+			return lxshared.ReadDirents(walkCtx, fd, buf)
 		}
 		// Subdir's readdir: first call returns a malformed buffer
 		// (one valid record + one with d_reclen = 0). Second call
@@ -725,7 +726,7 @@ func TestWalker_FifoSpecial(t *testing.T) {
 	}
 }
 
-// TestWalker_OneFS_CrossDeviceDir uses the statAtFn seam to simulate a
+// TestWalker_OneFS_CrossDeviceDir uses the lxshared.StatAtFn seam to simulate a
 // directory whose resolved dev != rootDev. Confirms the -x check at
 // processDirent's KindDir branch drops the cross-device dir without
 // pushing a DirJob (no error counter bump per SPEC § 3.6).
@@ -742,10 +743,10 @@ func TestWalker_OneFS_CrossDeviceDir(t *testing.T) {
 	// Seam: rewrite the dev field of statx output for "cross-fs" to a
 	// synthetic device ID different from rootDev. All other entries
 	// stat normally.
-	origStatAt := statAtFn
-	t.Cleanup(func() { statAtFn = origStatAt })
+	origStatAt := lxshared.StatAtFn
+	t.Cleanup(func() { lxshared.StatAtFn = origStatAt })
 	const syntheticDevMajor = 9999
-	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+	lxshared.StatAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 		if err := origStatAt(dirfd, name, follow, out); err != nil {
 			return err
 		}
@@ -798,9 +799,9 @@ func TestWalker_OneFS_NonDirCrossDeviceRetained(t *testing.T) {
 	}
 
 	// Seam: pretend "file-bind" lives on a different device.
-	origStatAt := statAtFn
-	t.Cleanup(func() { statAtFn = origStatAt })
-	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+	origStatAt := lxshared.StatAtFn
+	t.Cleanup(func() { lxshared.StatAtFn = origStatAt })
+	lxshared.StatAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 		if err := origStatAt(dirfd, name, follow, out); err != nil {
 			return err
 		}
@@ -845,9 +846,9 @@ func TestWalker_L_OneFSRecheckOnResolvedTarget(t *testing.T) {
 	// Seam: rewrite ONLY the follow-statx result for "link-to-target"
 	// to make the target appear cross-device. The no-follow stat
 	// (which sees the symlink's own dev) returns unmodified.
-	origStatAt := statAtFn
-	t.Cleanup(func() { statAtFn = origStatAt })
-	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+	origStatAt := lxshared.StatAtFn
+	t.Cleanup(func() { lxshared.StatAtFn = origStatAt })
+	lxshared.StatAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 		if err := origStatAt(dirfd, name, follow, out); err != nil {
 			return err
 		}
