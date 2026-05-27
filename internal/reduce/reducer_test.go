@@ -1,0 +1,405 @@
+package reduce_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/jafo/dude/internal/model"
+	"github.com/jafo/dude/internal/reduce"
+)
+
+// feed runs the reducer against an inline batch stream. Returns the final
+// Result for inspection.
+func feed(t *testing.T, opts reduce.ReducerOptions, roots []reduce.RootDescriptor, batches []model.ReducerInput) *reduce.Result {
+	t.Helper()
+	sink := make(chan model.ReducerInput, len(batches)+1)
+	for _, b := range batches {
+		sink <- b
+	}
+	close(sink)
+	r := reduce.New(opts)
+	res, err := r.Run(context.Background(), sink, roots)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return res
+}
+
+// TestReducerWorkedExample1HardlinkSingleRoot mirrors SPEC § 6.5 Worked
+// Example 1: /r/a/f and /r/b/f are hardlinks (inode X, 100 bytes); /r/c/g
+// is a regular file (inode Y, 50 bytes). Phase B.2 picks /r/a/f as owner
+// because (FullPath, RootIdx) is lex-smaller; /r/b/f renders with 0 bytes.
+func TestReducerWorkedExample1HardlinkSingleRoot(t *testing.T) {
+	const (
+		dev                    = uint64(1)
+		inoR, inoA, inoB, inoC = uint64(100), uint64(101), uint64(102), uint64(103)
+		inoX, inoY             = uint64(200), uint64(201)
+	)
+
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: dev, Ino: inoR, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		// /r itself: 3 subdirs, no leaves
+		model.DirBatch{DirPath: "/r", DirDev: dev, DirIno: inoR, RootIdx: 0, Depth: 0, SubdirCount: 3, Continued: false},
+		// /r/a: leaf f (inode X, 100B)
+		model.DirBatch{DirPath: "/r/a", DirDev: dev, DirIno: inoA, RootIdx: 0, Depth: 1, Continued: false, Entries: []model.Entry{
+			{Name: "f", Kind: model.KindFile, Dev: dev, Ino: inoX, Bytes: 100},
+		}},
+		// /r/b: leaf f (inode X, 100B — same hardlink)
+		model.DirBatch{DirPath: "/r/b", DirDev: dev, DirIno: inoB, RootIdx: 0, Depth: 1, Continued: false, Entries: []model.Entry{
+			{Name: "f", Kind: model.KindFile, Dev: dev, Ino: inoX, Bytes: 100},
+		}},
+		// /r/c: leaf g (inode Y, 50B)
+		model.DirBatch{DirPath: "/r/c", DirDev: dev, DirIno: inoC, RootIdx: 0, Depth: 1, Continued: false, Entries: []model.Entry{
+			{Name: "g", Kind: model.KindFile, Dev: dev, Ino: inoY, Bytes: 50},
+		}},
+	}
+	// Phase 1 default: --count-links off, render depth 1.
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+
+	if got := res.Totals.Dirs; got != 4 {
+		t.Errorf("Totals.Dirs = %d; want 4 (/r + /r/a + /r/b + /r/c)", got)
+	}
+	if res.Interrupted {
+		t.Errorf("Interrupted = true; want false (no cancellation)")
+	}
+	// /r.Bytes = 100 (only X owned) + 50 (Y).
+	if got := res.Roots[0].Node.Bytes; got != 150 {
+		t.Errorf("/r.Bytes = %d; want 150 (100 owner + 50)", got)
+	}
+	if got := res.Roots[0].Node.Files; got != 2 {
+		t.Errorf("/r.Files = %d; want 2 (owner + Y; loser not counted)", got)
+	}
+	// Find /r/a and /r/b children and check their OwnBytes/Files.
+	var rA, rB, rC *model.DirNode
+	for _, c := range res.Roots[0].Node.Children {
+		switch c.Path {
+		case "/r/a":
+			rA = c
+		case "/r/b":
+			rB = c
+		case "/r/c":
+			rC = c
+		}
+	}
+	if rA == nil || rB == nil || rC == nil {
+		t.Fatalf("missing children; got %+v", res.Roots[0].Node.Children)
+	}
+	if rA.OwnBytes != 100 || rA.OwnFiles != 1 {
+		t.Errorf("/r/a: OwnBytes=%d OwnFiles=%d; want 100,1", rA.OwnBytes, rA.OwnFiles)
+	}
+	if rB.OwnBytes != 0 || rB.OwnFiles != 0 {
+		t.Errorf("/r/b: OwnBytes=%d OwnFiles=%d; want 0,0 (lost lex tiebreak to /r/a/f)", rB.OwnBytes, rB.OwnFiles)
+	}
+	if rC.OwnBytes != 50 || rC.OwnFiles != 1 {
+		t.Errorf("/r/c: OwnBytes=%d OwnFiles=%d; want 50,1", rC.OwnBytes, rC.OwnFiles)
+	}
+}
+
+// TestReducerWorkedExample1WithCountLinks: under -l, both /r/a/f and
+// /r/b/f are accounted fully (matches du -l).
+func TestReducerWorkedExample1WithCountLinks(t *testing.T) {
+	const (
+		dev                                = uint64(1)
+		inoR, inoA, inoB, inoC, inoX, inoY = uint64(100), uint64(101), uint64(102), uint64(103), uint64(200), uint64(201)
+	)
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: dev, Ino: inoR, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: dev, DirIno: inoR, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 3},
+		model.DirBatch{DirPath: "/r/a", DirDev: dev, DirIno: inoA, RootIdx: 0, Depth: 1, Continued: false, Entries: []model.Entry{
+			{Name: "f", Kind: model.KindFile, Dev: dev, Ino: inoX, Bytes: 100},
+		}},
+		model.DirBatch{DirPath: "/r/b", DirDev: dev, DirIno: inoB, RootIdx: 0, Depth: 1, Continued: false, Entries: []model.Entry{
+			{Name: "f", Kind: model.KindFile, Dev: dev, Ino: inoX, Bytes: 100},
+		}},
+		model.DirBatch{DirPath: "/r/c", DirDev: dev, DirIno: inoC, RootIdx: 0, Depth: 1, Continued: false, Entries: []model.Entry{
+			{Name: "g", Kind: model.KindFile, Dev: dev, Ino: inoY, Bytes: 50},
+		}},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1, CountLinks: true}, roots, batches)
+	if got := res.Roots[0].Node.Bytes; got != 250 {
+		t.Errorf("/r.Bytes = %d; want 250 (100+100+50 under -l)", got)
+	}
+	if got := res.Roots[0].Node.Files; got != 3 {
+		t.Errorf("/r.Files = %d; want 3 under -l", got)
+	}
+}
+
+// TestReducerWorkedExample2OverlappingFileOperand: dude . SPEC.md. Root 0
+// walks /home/.../dude and produces a leaf for SPEC.md; root 1 is a
+// RootEntry for SPEC.md directly. Both register sightings on the same
+// leaf-inode; lex tie on FullPath → RootIdx 0 wins.
+func TestReducerWorkedExample2OverlappingFileOperand(t *testing.T) {
+	const (
+		dev                      = uint64(1)
+		inoR0, inoSpec, fileSize = uint64(100), uint64(200), int64(53000)
+	)
+	roots := []reduce.RootDescriptor{
+		{Operand: ".", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: dev, Ino: inoR0, Kind: model.KindDir}},
+		{Operand: "SPEC.md", Spec: model.RootSpec{Path: "/r/SPEC.md", Idx: 1, Dev: dev, Ino: inoSpec,
+			Kind: model.KindFile, Blocks: fileSize, Size: fileSize}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: dev, DirIno: inoR0, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 0,
+			Entries: []model.Entry{
+				{Name: "SPEC.md", Kind: model.KindFile, Dev: dev, Ino: inoSpec, Bytes: fileSize},
+			}},
+		model.RootEntry{Spec: roots[1].Spec},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	// Root 0 owns the SPEC.md inode by lex tiebreak (RootIdx 0 < 1).
+	if got := res.Roots[0].AttributedTo; got != -1 {
+		t.Errorf("root 0 AttributedTo = %d; want -1 (owns its root inode)", got)
+	}
+	// Root 1 (SPEC.md leaf-root) lost the tiebreak; AttributedTo = 0.
+	if got := res.Roots[1].AttributedTo; got != 0 {
+		t.Errorf("root 1 AttributedTo = %d; want 0 (lost to root 0)", got)
+	}
+	// Root 0's section sums to fileSize (one row).
+	if got := res.Roots[0].Node.Bytes; got != fileSize {
+		t.Errorf("root 0 Bytes = %d; want %d", got, fileSize)
+	}
+	// Root 1's section sums to 0 (the leaf is a loser).
+	if got := res.Roots[1].Node.Bytes; got != 0 {
+		t.Errorf("root 1 Bytes = %d; want 0 (deduped away to root 0)", got)
+	}
+	// The loser leaf in root 1 has 0 bytes and 0 files.
+	if len(res.Roots[1].Node.Leaves) != 1 {
+		t.Fatalf("root 1 should have 1 leaf (the deduped SPEC.md); got %d", len(res.Roots[1].Node.Leaves))
+	}
+	loser := res.Roots[1].Node.Leaves[0]
+	if loser.Bytes != 0 || loser.Files != 0 {
+		t.Errorf("root 1 leaf: Bytes=%d Files=%d; want 0,0", loser.Bytes, loser.Files)
+	}
+}
+
+// TestReducerWorkedExample3OverlappingDirOperands: dude /r /r/sub. S =
+// inode of /r/sub. /r/sub is walked from BOTH operand contexts (RootIdx 0
+// and 1). Phase B.1 picks the lex-min owner of S; same path + lower
+// RootIdx → RootIdx 0 wins.
+func TestReducerWorkedExample3OverlappingDirOperands(t *testing.T) {
+	const (
+		dev              = uint64(1)
+		inoT, inoS, inoX = uint64(100), uint64(200), uint64(300)
+		selfT, selfS     = int64(4096), int64(4096)
+		fileX            = int64(100)
+	)
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: dev, Ino: inoT, Kind: model.KindDir}},
+		{Operand: "/r/sub", Spec: model.RootSpec{Path: "/r/sub", Idx: 1, Dev: dev, Ino: inoS, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		// Root 0 walks /r and /r/sub.
+		model.DirBatch{DirPath: "/r", DirDev: dev, DirIno: inoT, DirBytes: selfT, RootIdx: 0, Depth: 0,
+			Continued: false, SubdirCount: 1},
+		model.DirBatch{DirPath: "/r/sub", DirDev: dev, DirIno: inoS, DirBytes: selfS, RootIdx: 0, Depth: 1,
+			Continued: false, SubdirCount: 0, Entries: []model.Entry{
+				{Name: "a", Kind: model.KindFile, Dev: dev, Ino: inoX, Bytes: fileX},
+			}},
+		// Root 1 walks /r/sub.
+		model.DirBatch{DirPath: "/r/sub", DirDev: dev, DirIno: inoS, DirBytes: selfS, RootIdx: 1, Depth: 0,
+			Continued: false, SubdirCount: 0, Entries: []model.Entry{
+				{Name: "a", Kind: model.KindFile, Dev: dev, Ino: inoX, Bytes: fileX},
+			}},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	// Root 0's section: /r.Bytes should be selfT + selfS + fileX = 8292.
+	want0 := selfT + selfS + fileX
+	if got := res.Roots[0].Node.Bytes; got != want0 {
+		t.Errorf("root 0 (/r) Bytes = %d; want %d (selfT + selfS + fileX)", got, want0)
+	}
+	// Root 1's section: /r/sub.Bytes should be 0 (lost the dir tiebreak).
+	if got := res.Roots[1].Node.Bytes; got != 0 {
+		t.Errorf("root 1 (/r/sub) Bytes = %d; want 0 (attributed to root 0)", got)
+	}
+	// Root 0 owns its own root inode T.
+	if got := res.Roots[0].AttributedTo; got != -1 {
+		t.Errorf("root 0 AttributedTo = %d; want -1", got)
+	}
+	// Root 1's root inode S is owned by root 0's /r/sub sighting → AttributedTo = 0.
+	if got := res.Roots[1].AttributedTo; got != 0 {
+		t.Errorf("root 1 AttributedTo = %d; want 0", got)
+	}
+}
+
+// TestReducerEmptyDirCreatesDirNode: a root that emits exactly one batch
+// (empty dir) gets a DirNode with no leaves and 0 bytes.
+func TestReducerEmptyDirCreatesDirNode(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, DirBytes: 4096, RootIdx: 0, Depth: 0, Continued: false},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	if res.Roots[0].Node.Bytes != 4096 {
+		t.Errorf("empty root: Bytes = %d; want 4096 (just SelfBytes)", res.Roots[0].Node.Bytes)
+	}
+	if res.Roots[0].Node.Files != 0 {
+		t.Errorf("empty root: Files = %d; want 0", res.Roots[0].Node.Files)
+	}
+	if len(res.Roots[0].Node.Leaves) != 0 || len(res.Roots[0].Node.Children) != 0 {
+		t.Errorf("empty root: %d leaves, %d children; want 0,0",
+			len(res.Roots[0].Node.Leaves), len(res.Roots[0].Node.Children))
+	}
+}
+
+// TestReducerCancellationProducesPartialResult: ctx is cancelled before
+// the sink is drained; Phase B/C still run on whatever arrived, and the
+// Result.Interrupted flag is set.
+func TestReducerCancellationProducesPartialResult(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+
+	sink := make(chan model.ReducerInput, 4)
+	// One batch only; cancel before draining the rest.
+	sink <- model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, DirBytes: 4096, RootIdx: 0, Depth: 0, Continued: false}
+	close(sink)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancel BEFORE Run starts
+
+	r := reduce.New(reduce.ReducerOptions{RenderDepth: 1})
+	res, err := r.Run(ctx, sink, roots)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.Interrupted {
+		t.Errorf("Interrupted = false; want true (ctx cancelled)")
+	}
+	// Partial state still consistent: root walked once, 4096 bytes from
+	// SelfBytes, 1 dir counted.
+	if res.Totals.Dirs != 1 {
+		t.Errorf("Totals.Dirs = %d; want 1", res.Totals.Dirs)
+	}
+}
+
+// TestReducerUnstartedRootSurvives: a root never gets any sink event
+// (cancellation past dispatch). The placeholder RootInfo still appears in
+// Result.Roots with AttributedTo=-1 and zero-byte node.
+func TestReducerUnstartedRootSurvives(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/walked", Spec: model.RootSpec{Path: "/walked", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+		{Operand: "/unwalked", Spec: model.RootSpec{Path: "/unwalked", Idx: 1, Dev: 1, Ino: 200, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/walked", DirDev: 1, DirIno: 100, DirBytes: 4096, RootIdx: 0, Depth: 0, Continued: false},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	if len(res.Roots) != 2 {
+		t.Fatalf("want 2 roots; got %d", len(res.Roots))
+	}
+	if res.Roots[1].Operand != "/unwalked" {
+		t.Errorf("unwalked operand missing")
+	}
+	if res.Roots[1].AttributedTo != -1 {
+		t.Errorf("unwalked AttributedTo = %d; want -1", res.Roots[1].AttributedTo)
+	}
+	if res.Roots[1].Node.Bytes != 0 || res.Roots[1].Node.Files != 0 {
+		t.Errorf("unwalked node: Bytes=%d Files=%d; want 0,0",
+			res.Roots[1].Node.Bytes, res.Roots[1].Node.Files)
+	}
+}
+
+// TestReducerContinuedBatches: a single dir emits two Continued batches
+// (one with Continued: true, one final). The reducer attaches both to the
+// same DirNode and counts the dir exactly once.
+func TestReducerContinuedBatches(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		// First chunk: 2 entries, Continued: true. ErrCounts carry partial
+		// per-batch counts.
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: true,
+			Errs: model.ErrCounts{PermDenied: 1},
+			Entries: []model.Entry{
+				{Name: "a", Kind: model.KindFile, Dev: 1, Ino: 200, Bytes: 10},
+				{Name: "b", Kind: model.KindFile, Dev: 1, Ino: 201, Bytes: 20},
+			}},
+		// Final chunk: 1 entry, Continued: false. ErrCounts here only.
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 0,
+			Errs: model.ErrCounts{Other: 1},
+			Entries: []model.Entry{
+				{Name: "c", Kind: model.KindFile, Dev: 1, Ino: 202, Bytes: 30},
+			}},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	if res.Totals.Dirs != 1 {
+		t.Errorf("Dirs = %d; want 1 (Continued batches don't double-count)", res.Totals.Dirs)
+	}
+	if res.Totals.PermDenied != 1 || res.Totals.OtherErrors != 1 {
+		t.Errorf("Totals = %+v; want PermDenied=1, OtherErrors=1", res.Totals)
+	}
+	if res.Roots[0].Node.Files != 3 {
+		t.Errorf("Files = %d; want 3 (all entries across both batches)", res.Roots[0].Node.Files)
+	}
+	if res.Roots[0].Node.Bytes != 60 {
+		t.Errorf("Bytes = %d; want 60 (10+20+30)", res.Roots[0].Node.Bytes)
+	}
+}
+
+// TestReducerFileRootEntry: a file-as-root operand (non-overlapping) is
+// rendered as a single-row section.
+func TestReducerFileRootEntry(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "f.txt", Spec: model.RootSpec{
+			Path:   "/f.txt",
+			Idx:    0,
+			Dev:    1,
+			Ino:    500,
+			Blocks: 1024,
+			Size:   500,
+			Kind:   model.KindFile,
+		}},
+	}
+	batches := []model.ReducerInput{
+		model.RootEntry{Spec: roots[0].Spec},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	if res.Roots[0].Node.Bytes != 1024 {
+		t.Errorf("file root Bytes = %d; want 1024 (disk mode)", res.Roots[0].Node.Bytes)
+	}
+	if res.Roots[0].Node.Files != 1 {
+		t.Errorf("file root Files = %d; want 1", res.Roots[0].Node.Files)
+	}
+	if res.Roots[0].AttributedTo != -1 {
+		t.Errorf("file root AttributedTo = %d; want -1 (sole sighting)", res.Roots[0].AttributedTo)
+	}
+}
+
+// TestReducerFileRootEntryApparent: a file-as-root operand in apparent
+// mode uses Spec.Size, not Blocks.
+func TestReducerFileRootEntryApparent(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "f.txt", Spec: model.RootSpec{
+			Path: "/f.txt", Idx: 0, Dev: 1, Ino: 500,
+			Blocks: 1024, Size: 500, Kind: model.KindFile,
+		}},
+	}
+	batches := []model.ReducerInput{model.RootEntry{Spec: roots[0].Spec}}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1, ApparentSize: true}, roots, batches)
+	if res.Roots[0].Node.Bytes != 500 {
+		t.Errorf("apparent: file root Bytes = %d; want 500 (Size)", res.Roots[0].Node.Bytes)
+	}
+}
+
+// TestReducerSpecialRootEntryApparent: a special-file (FIFO) root in
+// apparent mode has 0 bytes.
+func TestReducerSpecialRootEntryApparent(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "fifo", Spec: model.RootSpec{
+			Path: "/fifo", Idx: 0, Dev: 1, Ino: 700,
+			Blocks: 0, Size: 0, Kind: model.KindSpecial,
+		}},
+	}
+	batches := []model.ReducerInput{model.RootEntry{Spec: roots[0].Spec}}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1, ApparentSize: true}, roots, batches)
+	if res.Roots[0].Node.Bytes != 0 {
+		t.Errorf("apparent fifo Bytes = %d; want 0", res.Roots[0].Node.Bytes)
+	}
+}

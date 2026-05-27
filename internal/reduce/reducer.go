@@ -1,0 +1,448 @@
+// Package reduce implements the two-phase reducer that drains a DirBatch /
+// RootEntry sink stream and produces the per-root output tree consumed by
+// the renderer. See SPEC.md § 6.5 and PHASE_1.md § 4.5.
+package reduce
+
+import (
+	"context"
+	"path/filepath"
+
+	"github.com/jafo/dude/internal/model"
+)
+
+// ReducerOptions tunes the reducer's behavior. Phase 1 wires only
+// ApparentSize and RenderDepth; CountLinks and Shallow are Phase 2.
+type ReducerOptions struct {
+	// ApparentSize mirrors WalkOptions.ApparentSize. The reducer needs it
+	// for resolving RootEntry leaf Bytes from RootSpec (specials → 0 in
+	// apparent, regular files → Size, etc.). DirBatches already carry
+	// pre-resolved Entry.Bytes from the walker.
+	ApparentSize bool
+	// CountLinks (-l) — Phase 2.
+	CountLinks bool
+	// RenderDepth bounds how deep DirNode.Leaves is retained after Phase B
+	// (1 = flat output; deeper for Phase 3 --tree).
+	RenderDepth int
+	// Shallow (Phase 2) skips Phase C rollup.
+	Shallow bool
+}
+
+// RootDescriptor pairs a user-supplied operand string with its post-stat
+// RootSpec. The reducer seeds Result.Roots from the descriptor list at the
+// top of Run so even operands that never emit any sink event (cancelled
+// before walk starts) still appear in the output with a well-formed
+// RootInfo (PHASE_1.md § 4.5).
+type RootDescriptor struct {
+	Operand string
+	Spec    model.RootSpec
+}
+
+// Result is the reducer's output: per-root info + aggregated totals + a
+// flag noting whether the run was cancelled mid-walk. The CLI maps
+// Interrupted to exit code 2; the renderer marks output accordingly.
+type Result struct {
+	Roots       []*RootInfo
+	Totals      Totals
+	Interrupted bool
+}
+
+// RootInfo carries per-operand state the renderer needs. AttributedTo
+// describes only the ROOT INODE — descendants under this operand may still
+// own *their* bytes via leaf attribution (PHASE_1.md § 4.5).
+type RootInfo struct {
+	Operand      string
+	Spec         model.RootSpec
+	Node         *model.DirNode
+	AttributedTo int // -1 if this root's root inode is the lex-min owner; else winner.RootIdx
+}
+
+// Totals aggregates run-wide counts. PermDenied/NotFound/OtherErrors come
+// from rolling up every DirBatch.Errs (single source of truth, SPEC § 6.9).
+type Totals struct {
+	Bytes       int64
+	Files       int64
+	Dirs        int64
+	PermDenied  int64
+	NotFound    int64
+	OtherErrors int64
+}
+
+// dirKey identifies one DirNode in dirNodes: overlapping roots produce
+// distinct trees so we don't collapse them on path alone.
+type dirKey struct {
+	RootIdx int
+	Path    string
+}
+
+// Reducer holds Phase 1's accounting state. Single-goroutine — only Run
+// touches the maps. PHASE_1.md § 4.5 deviates from PHASE_1.md's New(cw,
+// opts) signature by dropping the *console.Writer argument: the reducer
+// only aggregates counts; the per-event sentinel message is the walker's
+// job via the perm callback (SPEC § 6.9 single-source-of-truth). When
+// Phase 2 wires --verbose error logging, the cw argument can be added back.
+type Reducer struct {
+	opts ReducerOptions
+
+	dirNodes    map[dirKey]*model.DirNode
+	initialized map[dirKey]bool
+	dirInodes   map[model.DevIno]*model.DirInodeRec
+	leafInodes  map[model.DevIno]*model.LeafInodeRec
+
+	rootInfo []*RootInfo
+	totals   Totals
+}
+
+// New constructs a Reducer with the given options. The returned Reducer is
+// single-use — Run is meant to be called once per process invocation.
+func New(opts ReducerOptions) *Reducer {
+	if opts.RenderDepth <= 0 {
+		opts.RenderDepth = 1
+	}
+	return &Reducer{opts: opts}
+}
+
+// Run drains the sink, applies Phase B (attribution + post-pass) and Phase
+// C (rollup), and returns the assembled Result. The ctx is consulted only
+// for the Interrupted flag — Phase B/C always run, so partial output is
+// internally consistent (SPEC § 6.5 / PHASE_1.md § 4.5 cancellation
+// behavior).
+func (r *Reducer) Run(ctx context.Context, sink <-chan model.ReducerInput, roots []RootDescriptor) (*Result, error) {
+	// Seed root placeholders so every operand has a RootInfo even if no
+	// events arrive for it (cancellation, unstarted root).
+	r.dirNodes = make(map[dirKey]*model.DirNode)
+	r.initialized = make(map[dirKey]bool)
+	r.dirInodes = make(map[model.DevIno]*model.DirInodeRec)
+	r.leafInodes = make(map[model.DevIno]*model.LeafInodeRec)
+	r.rootInfo = make([]*RootInfo, len(roots))
+	for i, rd := range roots {
+		node := &model.DirNode{
+			Path:    rd.Spec.Path,
+			RootIdx: i,
+			Dev:     rd.Spec.Dev,
+		}
+		r.rootInfo[i] = &RootInfo{
+			Operand:      rd.Operand,
+			Spec:         rd.Spec,
+			Node:         node,
+			AttributedTo: -1,
+		}
+	}
+
+	// Phase A — drain the sink.
+	r.phaseA(sink)
+	interrupted := ctx.Err() != nil
+
+	// Phase B.1 — directory self-bytes attribution.
+	r.phaseB1()
+	// Phase B.2 — leaf attribution.
+	r.phaseB2()
+	// Phase B post-pass — compute AttributedTo while maps still alive,
+	// then drop the inode maps and prune Leaves.
+	r.computeAttributedTo()
+	r.dirInodes = nil
+	r.leafInodes = nil
+	r.pruneLeaves()
+
+	// Phase C — rollup unless Shallow.
+	if !r.opts.Shallow {
+		for _, ri := range r.rootInfo {
+			rollup(ri.Node)
+		}
+	}
+
+	return &Result{
+		Roots:       r.rootInfo,
+		Totals:      r.totals,
+		Interrupted: interrupted,
+	}, nil
+}
+
+// phaseA drains the sink, classifying each input as DirBatch (real
+// directory enumeration) or RootEntry (non-dir root operand).
+func (r *Reducer) phaseA(sink <-chan model.ReducerInput) {
+	for ri := range sink {
+		switch v := ri.(type) {
+		case model.DirBatch:
+			r.handleDirBatch(v)
+		case model.RootEntry:
+			r.handleRootEntry(v)
+		default:
+			// Unexpected — defensive; the sealed-interface design
+			// (SPEC § 6.3) prevents this in practice.
+		}
+	}
+}
+
+// handleDirBatch applies Phase A step 1-5 for a single DirBatch.
+//
+// AIDEV-NOTE: parent lookup relies on emit-before-push (SPEC § 6.2): a
+// child's DirBatch arrives only after the parent's first batch, so
+// dirNodes[parent key] is guaranteed present when Depth > 0.
+func (r *Reducer) handleDirBatch(b model.DirBatch) {
+	key := dirKey{RootIdx: b.RootIdx, Path: b.DirPath}
+	node, exists := r.dirNodes[key]
+	if !exists {
+		if b.Depth == 0 {
+			// First batch for a root operand: reuse the pre-seeded
+			// placeholder so RootInfo.Node remains the same pointer
+			// across the run.
+			node = r.rootInfo[b.RootIdx].Node
+		} else {
+			node = &model.DirNode{
+				Path:    b.DirPath,
+				RootIdx: b.RootIdx,
+			}
+		}
+		r.dirNodes[key] = node
+	}
+	if !r.initialized[key] {
+		// One-time init for this DirNode: SelfBytes, parent wiring,
+		// dir-inode sighting registration.
+		node.SelfBytes = b.DirBytes
+		node.Dev = b.DirDev
+		if b.Depth > 0 {
+			parent := r.dirNodes[dirKey{RootIdx: b.RootIdx, Path: filepath.Dir(b.DirPath)}]
+			// Parent MUST exist per emit-before-push. If somehow it
+			// doesn't (e.g. a malformed sink stream), we silently
+			// orphan the node — Phase C rollup just won't reach it.
+			if parent != nil {
+				parent.Children = append(parent.Children, node)
+				node.Parent = parent
+			}
+		}
+		// Register dir-inode sighting.
+		di := model.DevIno{Dev: b.DirDev, Ino: b.DirIno}
+		rec := r.dirInodes[di]
+		if rec == nil {
+			rec = &model.DirInodeRec{SelfBytes: b.DirBytes}
+			r.dirInodes[di] = rec
+		}
+		rec.Sightings = append(rec.Sightings, model.DirSighting{Node: node, RootIdx: b.RootIdx})
+		r.initialized[key] = true
+	}
+
+	// Step 2: process leaf entries (always — Continued batches carry
+	// additional entries for the same DirNode).
+	for i := range b.Entries {
+		e := b.Entries[i]
+		leaf := &model.LeafResult{
+			Name:     e.Name,
+			FullPath: filepath.Join(b.DirPath, e.Name),
+			Kind:     e.Kind,
+			Dev:      e.Dev,
+			Ino:      e.Ino,
+			Parent:   node,
+		}
+		node.Leaves = append(node.Leaves, leaf)
+
+		li := model.DevIno{Dev: e.Dev, Ino: e.Ino}
+		rec := r.leafInodes[li]
+		if rec == nil {
+			rec = &model.LeafInodeRec{Bytes: e.Bytes}
+			r.leafInodes[li] = rec
+		}
+		rec.Sightings = append(rec.Sightings, model.LeafSighting{Leaf: leaf, RootIdx: b.RootIdx})
+	}
+
+	// Step 5: aggregate ErrCounts. ErrCounts.PermDenied is the
+	// authoritative source for the footer / JSON skipped_unreadable.
+	r.totals.PermDenied += int64(b.Errs.PermDenied)
+	r.totals.NotFound += int64(b.Errs.NotFound)
+	r.totals.OtherErrors += int64(b.Errs.Other)
+
+	// Dir count: 1 per dir, only on the final (Continued: false) batch
+	// — so a 4096-split big dir still counts as one dir.
+	if !b.Continued {
+		r.totals.Dirs++
+	}
+}
+
+// handleRootEntry applies the Phase A RootEntry path for a non-directory
+// root operand.
+func (r *Reducer) handleRootEntry(re model.RootEntry) {
+	synth := r.rootInfo[re.Spec.Idx].Node // pre-seeded placeholder
+	leaf := &model.LeafResult{
+		Name:     filepath.Base(re.Spec.Path),
+		FullPath: re.Spec.Path,
+		Kind:     re.Spec.Kind,
+		Dev:      re.Spec.Dev,
+		Ino:      re.Spec.Ino,
+		Parent:   synth,
+	}
+	synth.Leaves = append(synth.Leaves, leaf)
+	bytes := rootEntryBytes(re.Spec, r.opts.ApparentSize)
+	di := model.DevIno{Dev: re.Spec.Dev, Ino: re.Spec.Ino}
+	rec := r.leafInodes[di]
+	if rec == nil {
+		rec = &model.LeafInodeRec{Bytes: bytes}
+		r.leafInodes[di] = rec
+	}
+	rec.Sightings = append(rec.Sightings, model.LeafSighting{Leaf: leaf, RootIdx: re.Spec.Idx})
+}
+
+// rootEntryBytes resolves the accounted bytes for a non-directory root in
+// the configured mode (SPEC § 3.1 / PHASE_1.md § 4.5 RootEntry note).
+func rootEntryBytes(spec model.RootSpec, apparent bool) int64 {
+	if apparent {
+		switch spec.Kind {
+		case model.KindFile, model.KindSymlink:
+			return spec.Size
+		case model.KindSpecial, model.KindDir:
+			return 0
+		}
+		return 0
+	}
+	return spec.Blocks
+}
+
+// phaseB1 attributes directory self-bytes. Default branch: lex-(Path,
+// RootIdx) argmin wins. CountLinks (-l) credits every sighting fully
+// (Phase 2; the hook is here so the reducer's shape doesn't change later).
+//
+// AIDEV-NOTE: Phase B runs over whatever Phase A collected — partial
+// state from cancellation is still internally consistent (deduped, rolled
+// up). The renderer signals partial-ness via Result.Interrupted.
+func (r *Reducer) phaseB1() {
+	for _, rec := range r.dirInodes {
+		if len(rec.Sightings) == 0 {
+			continue
+		}
+		if r.opts.CountLinks {
+			for _, s := range rec.Sightings {
+				s.Node.OwnBytes += rec.SelfBytes
+			}
+			continue
+		}
+		owner := argminDirSighting(rec.Sightings)
+		owner.Node.OwnBytes += rec.SelfBytes
+	}
+}
+
+// phaseB2 attributes leaf bytes. Owner sets Leaf.Bytes/Files + bumps
+// parent.OwnBytes/OwnFiles; losers stay at 0 (or full account under -l).
+func (r *Reducer) phaseB2() {
+	for _, rec := range r.leafInodes {
+		if len(rec.Sightings) == 0 {
+			continue
+		}
+		if r.opts.CountLinks {
+			for _, s := range rec.Sightings {
+				s.Leaf.Bytes = rec.Bytes
+				s.Leaf.Files = 1
+				s.Leaf.Parent.OwnBytes += rec.Bytes
+				s.Leaf.Parent.OwnFiles += 1
+			}
+			continue
+		}
+		owner := argminLeafSighting(rec.Sightings)
+		owner.Leaf.Bytes = rec.Bytes
+		owner.Leaf.Files = 1
+		owner.Leaf.Parent.OwnBytes += rec.Bytes
+		owner.Leaf.Parent.OwnFiles += 1
+		// Losing sightings: Bytes/Files stay zero by zero-value default.
+	}
+}
+
+// computeAttributedTo fills RootInfo.AttributedTo for every root by
+// consulting the (still-populated) inode maps. MUST run before the maps
+// are dropped.
+func (r *Reducer) computeAttributedTo() {
+	for i, ri := range r.rootInfo {
+		di := model.DevIno{Dev: ri.Spec.Dev, Ino: ri.Spec.Ino}
+		switch ri.Spec.Kind {
+		case model.KindDir:
+			rec, ok := r.dirInodes[di]
+			if !ok || len(rec.Sightings) == 0 {
+				// Unstarted root or cancelled before any batch arrived.
+				continue
+			}
+			owner := argminDirSighting(rec.Sightings)
+			if owner.RootIdx != i {
+				r.rootInfo[i].AttributedTo = owner.RootIdx
+			}
+		case model.KindFile, model.KindSymlink, model.KindSpecial:
+			rec, ok := r.leafInodes[di]
+			if !ok || len(rec.Sightings) == 0 {
+				continue
+			}
+			owner := argminLeafSighting(rec.Sightings)
+			if owner.RootIdx != i {
+				r.rootInfo[i].AttributedTo = owner.RootIdx
+			}
+		}
+	}
+}
+
+// pruneLeaves drops out-of-window leaves from every DirNode. For Phase 1
+// (flat output), only the root level retains leaves — descendant
+// directories' leaves are unused by the flat renderer and can be released.
+// (SPEC § 6.5 Leaf retention.)
+func (r *Reducer) pruneLeaves() {
+	for _, ri := range r.rootInfo {
+		pruneLeavesRecur(ri.Node, 0, r.opts.RenderDepth)
+	}
+}
+
+func pruneLeavesRecur(n *model.DirNode, depth, maxDepth int) {
+	if n == nil {
+		return
+	}
+	if depth >= maxDepth {
+		n.Leaves = nil
+	}
+	for _, c := range n.Children {
+		pruneLeavesRecur(c, depth+1, maxDepth)
+	}
+}
+
+// rollup applies Phase C: post-order traversal summing children into
+// node.Bytes and node.Files.
+func rollup(n *model.DirNode) {
+	if n == nil {
+		return
+	}
+	for _, c := range n.Children {
+		rollup(c)
+	}
+	n.Bytes = n.OwnBytes
+	n.Files = n.OwnFiles
+	for _, c := range n.Children {
+		n.Bytes += c.Bytes
+		n.Files += c.Files
+	}
+}
+
+// argminDirSighting returns the lex-(Path, RootIdx) minimum sighting.
+func argminDirSighting(s []model.DirSighting) model.DirSighting {
+	best := s[0]
+	for i := 1; i < len(s); i++ {
+		x := s[i]
+		if x.Node.Path < best.Node.Path ||
+			(x.Node.Path == best.Node.Path && x.RootIdx < best.RootIdx) {
+			best = x
+		}
+	}
+	return best
+}
+
+// argminLeafSighting returns the lex-(FullPath, RootIdx) minimum sighting.
+func argminLeafSighting(s []model.LeafSighting) model.LeafSighting {
+	best := s[0]
+	for i := 1; i < len(s); i++ {
+		x := s[i]
+		if x.Leaf.FullPath < best.Leaf.FullPath ||
+			(x.Leaf.FullPath == best.Leaf.FullPath && x.RootIdx < best.RootIdx) {
+			best = x
+		}
+	}
+	return best
+}
+
+// FilesInRun returns the total file count after Phase B/C. Test helper.
+func (r *Reducer) FilesInRun() int64 {
+	var n int64
+	for _, ri := range r.rootInfo {
+		n += ri.Node.Files
+	}
+	return n
+}
