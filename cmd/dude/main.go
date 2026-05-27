@@ -1,35 +1,332 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/jafo/dude/internal/console"
+	"github.com/jafo/dude/internal/model"
+	"github.com/jafo/dude/internal/reduce"
+	"github.com/jafo/dude/internal/render"
 	"github.com/jafo/dude/internal/version"
+	"github.com/jafo/dude/internal/walk/stdlib"
 )
 
+// runOpts carries the parsed CLI flags into runDude.
+type runOpts struct {
+	bytesMode    bool
+	human        bool
+	topN         int
+	apparentSize bool
+	jsonOutput   bool
+	workers      int
+	verbose      bool
+}
+
+// rootOpts is the program-wide options struct backing the flag set.
+var rootOpts runOpts
+
+// outputs allow tests to substitute fakes for stdout / stderr / failure
+// behaviors (write-error injection for exit-3 testing).
+type outputs struct {
+	stdout io.Writer
+	stderr io.Writer
+}
+
+func newOutputs() outputs { return outputs{stdout: os.Stdout, stderr: os.Stderr} }
+
 func main() {
+	exitCode := execute(os.Args[1:], newOutputs())
+	os.Exit(exitCode)
+}
+
+// execute is the testable entry point — returns the exit code rather than
+// calling os.Exit so unit tests can drive the full pipeline.
+func execute(args []string, out outputs) int {
+	rootCmd := buildRootCmd(out)
+	rootCmd.SetArgs(args)
+	if err := rootCmd.Execute(); err != nil {
+		// cobra error (e.g. unknown flag) — exit 1.
+		var ec *exitCodeError
+		if errors.As(err, &ec) {
+			return ec.code
+		}
+		return 1
+	}
+	return 0
+}
+
+// exitCodeError lets RunE propagate a specific exit code up to execute().
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e *exitCodeError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("exit %d", e.code)
+}
+
+func (e *exitCodeError) Unwrap() error { return e.err }
+
+func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:   "dude [flags] [path...]",
 		Short: "Fast parallel disk usage",
 		Long:  "dude is a multithreaded du-like tool. See SPEC.md for the design.",
-		// AIDEV-NOTE: Phase 0 is scaffold only — the command body is a stub.
-		// Phase 1 wires CLI → walker → reducer → renderer.
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return fmt.Errorf("not implemented yet — Phase 0 scaffold only")
+			return runDude(args, out)
 		},
 		SilenceUsage:  true,
 		SilenceErrors: false,
 	}
-
 	rootCmd.Version = version.Version
 	rootCmd.SetVersionTemplate("dude {{.Version}}\n")
-
-	// Keep the Phase 0 CLI surface minimal: no auto-generated `completion` subcmd.
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
 
-	if err := rootCmd.Execute(); err != nil {
-		os.Exit(1)
+	// Output flags.
+	rootCmd.Flags().BoolVar(&rootOpts.human, "human", true, "Human-readable sizes (default; --bytes to disable)")
+	rootCmd.Flags().BoolVar(&rootOpts.bytesMode, "bytes", false, "Raw bytes")
+	rootCmd.Flags().IntVarP(&rootOpts.topN, "top", "n", 0, "Show only the top N entries per section (0 = no limit)")
+	rootCmd.Flags().BoolVar(&rootOpts.apparentSize, "apparent-size", false, "Sum st_size instead of st_blocks*512")
+	rootCmd.Flags().BoolVar(&rootOpts.jsonOutput, "json", false, "Emit JSON output")
+	rootCmd.Flags().IntVar(&rootOpts.workers, "workers", runtime.NumCPU(), "Walker concurrency")
+	rootCmd.Flags().BoolVar(&rootOpts.verbose, "verbose", false, "Per-entry error logging")
+
+	rootCmd.SetOut(out.stdout)
+	rootCmd.SetErr(out.stderr)
+	return rootCmd
+}
+
+// runDude is the Phase 1 pipeline implementation.
+//
+// AIDEV-NOTE: exit-code matrix per SPEC § 3.5:
+//   - 0 success (including permission skips)
+//   - 1 root failure / invalid args
+//   - 2 SIGINT / ctx.Canceled
+//   - 3 non-EPIPE write error from the renderer
+func runDude(args []string, out outputs) error {
+	// Step 1: defaults + validation.
+	if rootOpts.workers < 1 {
+		return &exitCodeError{code: 1, err: fmt.Errorf("--workers must be >= 1; got %d", rootOpts.workers)}
 	}
+	if len(args) == 0 {
+		args = []string{"."}
+	}
+
+	// Step 2: signal-aware context. SIGINT / SIGTERM → ctx.Cancel.
+	ctx, stop := contextWithCancelSignals()
+	defer stop()
+
+	// Step 3 + 4: normalize and pre-stat each operand.
+	roots := make([]reduce.RootDescriptor, 0, len(args))
+	for i, op := range args {
+		rd, err := prepareOperand(op, i, rootOpts.apparentSize)
+		if err != nil {
+			_, _ = fmt.Fprintln(out.stderr, err.Error())
+			return &exitCodeError{code: 1, err: err}
+		}
+		roots = append(roots, rd)
+	}
+
+	// Step 5: console writer, walker options.
+	cw := console.New(out.stdout, out.stderr, false /* isTTY: Phase 2 wires this */, rootOpts.verbose)
+	walkOpts := model.WalkOptions{
+		Workers:      rootOpts.workers,
+		ApparentSize: rootOpts.apparentSize,
+	}
+	startedAt := time.Now()
+
+	// Step 6: sink channel — owned by the CLI, closed after the last
+	// operand has been dispatched.
+	sink := make(chan model.ReducerInput, 1024)
+
+	// Step 7: start reducer goroutine.
+	reducerDone := make(chan struct{})
+	var (
+		result    *reduce.Result
+		reduceErr error
+	)
+	go func() {
+		defer close(reducerDone)
+		r := reduce.New(reduce.ReducerOptions{
+			ApparentSize: rootOpts.apparentSize,
+			RenderDepth:  1,
+		})
+		result, reduceErr = r.Run(ctx, sink, roots)
+	}()
+
+	// Step 8: per-operand dispatch.
+	walker := stdlib.NewWalker()
+	walker.SetPermReporter(cw.ReportPerm)
+	for _, rd := range roots {
+		if ctx.Err() != nil {
+			break // SIGINT received; don't start more operands.
+		}
+		if rd.Spec.Kind == model.KindDir {
+			if err := walker.WalkRoot(ctx, walkOpts, rd.Spec, sink); err != nil {
+				// Root-fatal error: print and exit 1 — unless it's a
+				// ctx.Canceled (then we proceed to render the partial
+				// result with exit 2).
+				if !errors.Is(err, context.Canceled) {
+					close(sink)
+					<-reducerDone
+					_, _ = fmt.Fprintln(out.stderr, err.Error())
+					return &exitCodeError{code: 1, err: err}
+				}
+			}
+		} else {
+			// Non-directory root: send RootEntry directly to the sink.
+			select {
+			case sink <- model.RootEntry{Spec: rd.Spec}:
+			case <-ctx.Done():
+			}
+		}
+	}
+
+	// Step 9: close sink, wait for reducer.
+	close(sink)
+	<-reducerDone
+	if reduceErr != nil {
+		_, _ = fmt.Fprintln(out.stderr, reduceErr.Error())
+		return &exitCodeError{code: 1, err: reduceErr}
+	}
+
+	// Step 11: render.
+	normalizedOperands := make([]string, len(roots))
+	for i, rd := range roots {
+		normalizedOperands[i] = rd.Spec.Path
+	}
+	if renderErr := renderResult(out.stdout, result, normalizedOperands, startedAt); renderErr != nil {
+		// Step 12.3/4: classify write error.
+		if errors.Is(renderErr, syscall.EPIPE) {
+			return nil // exit 0
+		}
+		return &exitCodeError{code: 3, err: renderErr}
+	}
+
+	// Step 12.2: SIGINT → exit 2 (after rendering partial output).
+	if result.Interrupted {
+		return &exitCodeError{code: 2, err: errors.New("interrupted")}
+	}
+	return nil
+}
+
+// renderResult dispatches to JSON or flat based on flags.
+func renderResult(w io.Writer, result *reduce.Result, operands []string, startedAt time.Time) error {
+	if rootOpts.jsonOutput {
+		return render.JSON(w, result, operands, render.JSONOpts{
+			TopN: rootOpts.topN,
+			Sort: render.SortOpts{Key: render.KeySize},
+		}, startedAt)
+	}
+	return render.Flat(w, result, render.FlatOpts{
+		BytesMode: rootOpts.bytesMode,
+		TopN:      rootOpts.topN,
+		Sort:      render.SortOpts{Key: render.KeySize},
+	}, startedAt)
+}
+
+// prepareOperand normalizes one operand and pre-stats it into a
+// RootDescriptor per SPEC § 6.3 step 1-2.
+//
+// AIDEV-NOTE: RequireDir captures the POSIX trailing-slash rule BEFORE
+// filepath.Clean strips it (SPEC § 6.3 v3.3 fix). Inputs like `file/`,
+// `file/.`, `file/..` must error with ENOTDIR even after Clean rewrites
+// them to a bare basename.
+func prepareOperand(operand string, idx int, apparent bool) (reduce.RootDescriptor, error) {
+	requireDir := hasPosixDirRequiredSuffix(operand)
+
+	abs, err := filepath.Abs(operand)
+	if err != nil {
+		return reduce.RootDescriptor{}, fmt.Errorf("operand %q: %w", operand, err)
+	}
+	abs = filepath.Clean(abs)
+
+	fi, statErr := os.Lstat(abs)
+	if statErr != nil {
+		return reduce.RootDescriptor{}, fmt.Errorf("operand %q: %w", operand, statErr)
+	}
+
+	// If RequireDir is set and the lstat'd object is a symlink, follow it
+	// once (SPEC § 6.3 step 2 selector). Phase 1 doesn't implement -L
+	// generally; this is the POSIX-trailing-slash special case.
+	if requireDir && fi.Mode()&fs.ModeSymlink != 0 {
+		if fi2, e2 := os.Stat(abs); e2 == nil {
+			fi = fi2
+		} else {
+			return reduce.RootDescriptor{}, fmt.Errorf("operand %q: %w", operand, e2)
+		}
+	}
+
+	if requireDir && !fi.IsDir() {
+		return reduce.RootDescriptor{}, fmt.Errorf("operand %q: %w", operand, syscall.ENOTDIR)
+	}
+
+	kind := classifyKindFromFileInfo(fi)
+	dev, ino, blocks, size, ok := platformStat(fi)
+	if !ok {
+		return reduce.RootDescriptor{}, fmt.Errorf("operand %q: stat returned non-syscall.Stat_t (unsupported platform?)", operand)
+	}
+
+	return reduce.RootDescriptor{
+		Operand: operand,
+		Spec: model.RootSpec{
+			Path:   abs,
+			Idx:    idx,
+			Dev:    dev,
+			Ino:    ino,
+			Blocks: blocks * 512, // BYTES per types.go contract
+			Size:   size,
+			Kind:   kind,
+		},
+	}, nil
+}
+
+func hasPosixDirRequiredSuffix(operand string) bool {
+	if operand == "" {
+		return false
+	}
+	if strings.HasSuffix(operand, "/") {
+		return true
+	}
+	if strings.HasSuffix(operand, "/.") || strings.HasSuffix(operand, "/..") {
+		return true
+	}
+	return false
+}
+
+func classifyKindFromFileInfo(fi fs.FileInfo) model.EntryKind {
+	if fi.IsDir() {
+		return model.KindDir
+	}
+	m := fi.Mode()
+	if m&fs.ModeSymlink != 0 {
+		return model.KindSymlink
+	}
+	if m&(fs.ModeNamedPipe|fs.ModeSocket|fs.ModeDevice|fs.ModeCharDevice|fs.ModeIrregular) != 0 {
+		return model.KindSpecial
+	}
+	return model.KindFile
+}
+
+// contextWithCancelSignals returns a ctx that is cancelled on
+// SIGINT/SIGTERM.
+func contextWithCancelSignals() (context.Context, context.CancelFunc) {
+	// signal.NotifyContext is the standard library pattern for this; the
+	// indirection allows test-time override.
+	return signalNotifyContextHook(context.Background(), os.Interrupt, syscall.SIGTERM)
 }

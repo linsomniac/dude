@@ -1,0 +1,211 @@
+//go:build linux
+
+// CLI integration tests. Cover the exit-code matrix per SPEC § 3.5 +
+// PHASE_1.md § 6 DoD via execute() (which returns the code instead of
+// calling os.Exit, so tests stay in-process).
+
+package main
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// resetFlags clears rootOpts between tests so flag state from one test
+// doesn't bleed into the next (cobra binds to the same package-global).
+func resetFlags() {
+	rootOpts = runOpts{human: true, workers: 1}
+}
+
+// failWriter is an io.Writer that always returns the configured error on
+// Write. Used to drive the exit-3 (renderer write-error) path.
+type failWriter struct{ err error }
+
+func (f *failWriter) Write(_ []byte) (int, error) { return 0, f.err }
+
+func TestVersionFlag(t *testing.T) {
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--version"}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit code = %d; want 0\nstderr: %s", code, stderr.String())
+	}
+	if !strings.HasPrefix(stdout.String(), "dude ") {
+		t.Errorf("--version stdout = %q; want \"dude <ver>\"", stdout.String())
+	}
+}
+
+func TestHelpFlag(t *testing.T) {
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--help"}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit code = %d; want 0", code)
+	}
+	if !strings.Contains(stdout.String(), "--apparent-size") {
+		t.Errorf("--help missing flag list; got:\n%s", stdout.String())
+	}
+}
+
+func TestUnknownFlagExitsOne(t *testing.T) {
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--no-such-flag"}, outputs{stdout: &stdout, stderr: &stderr}); code != 1 {
+		t.Fatalf("exit code = %d; want 1\nstderr: %s", code, stderr.String())
+	}
+}
+
+func TestNoOperandDefaultsToDot(t *testing.T) {
+	resetFlags()
+	rootOpts.workers = 1
+	// Run from a fresh tempdir so we know what "." has.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wd, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--bytes"}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit code = %d; want 0\nstderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "SIZE  PATH") {
+		t.Errorf("no-arg run should walk '.' and produce output; got:\n%s", stdout.String())
+	}
+}
+
+func TestNonexistentPathExitsOne(t *testing.T) {
+	resetFlags()
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{missing}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Errorf("exit code = %d; want 1", code)
+	}
+}
+
+func TestTrailingSlashOnFileExitsOne(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	f := filepath.Join(dir, "f")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := execute([]string{f + "/"}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 1 {
+		t.Errorf("exit code = %d; want 1 (ENOTDIR)\nstderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "not a directory") &&
+		!strings.Contains(stderr.String(), "ENOTDIR") {
+		t.Errorf("stderr should mention ENOTDIR; got: %s", stderr.String())
+	}
+}
+
+func TestFileAsOperand(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	f := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(f, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--bytes", f}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit code = %d; want 0\nstderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), filepath.Base(f)) {
+		t.Errorf("output should contain file path; got:\n%s", stdout.String())
+	}
+}
+
+func TestEPIPEReturnsExitZero(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Inject a writer that returns EPIPE. Per SPEC § 3.5 this is exit 0
+	// (matches du behavior on pipe-closed-by-reader).
+	stdout := &failWriter{err: &os.PathError{Op: "write", Path: "stdout", Err: syscall.EPIPE}}
+	var stderr bytes.Buffer
+	code := execute([]string{"--bytes", dir}, outputs{stdout: stdout, stderr: &stderr})
+	if code != 0 {
+		t.Errorf("EPIPE: exit code = %d; want 0", code)
+	}
+}
+
+func TestNonEPIPEWriteErrorExitsThree(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Inject a writer that returns a non-EPIPE error.
+	stdout := &failWriter{err: errors.New("disk full")}
+	var stderr bytes.Buffer
+	code := execute([]string{"--bytes", dir}, outputs{stdout: stdout, stderr: &stderr})
+	if code != 3 {
+		t.Errorf("non-EPIPE write error: exit code = %d; want 3", code)
+	}
+}
+
+func TestJSONOutputContainsSchema(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--json", "--bytes", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit code = %d; want 0", code)
+	}
+	if !strings.Contains(stdout.String(), `"schema": 1`) {
+		t.Errorf("--json output missing schema:1; got:\n%s", stdout.String())
+	}
+}
+
+func TestTopNDoesNotChangeTotals(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	for i := 0; i < 5; i++ {
+		path := filepath.Join(dir, "f"+string(rune('0'+i)))
+		if err := os.WriteFile(path, []byte("xxxxxx"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Run twice: once with --top 2, once without. totals should match.
+	run := func(args ...string) string {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		_ = execute(args, outputs{stdout: &stdout, stderr: &stderr})
+		return stdout.String()
+	}
+	full := run("--bytes", dir)
+	trunc := run("--bytes", "-n", "2", dir)
+	if extractFooterBytes(t, full) != extractFooterBytes(t, trunc) {
+		t.Errorf("--top truncation changed totals\nfull:\n%s\ntrunc:\n%s", full, trunc)
+	}
+}
+
+func extractFooterBytes(t *testing.T, out string) string {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "total ·") {
+			// Footer line: "<n>  total · ..."
+			fields := strings.Fields(line)
+			if len(fields) > 0 {
+				return fields[0]
+			}
+		}
+	}
+	t.Fatalf("no footer in output:\n%s", out)
+	return ""
+}
+
+// Compile-time check that the test helpers are unexported but reachable.
+var _ io.Writer = (*failWriter)(nil)
