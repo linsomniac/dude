@@ -1010,7 +1010,7 @@ func conformanceWalkers() []string {
 	return out
 }
 
-// assertCrossWalkerBytIdentity runs `args` under every conformance
+// assertCrossWalkerByteIdentity runs `args` under every conformance
 // walker, strips volatile fields, and asserts every pair produces
 // byte-identical output. For 3 walkers this checks 3 pairs
 // (stdlib↔linux, stdlib↔uring, linux↔uring) via N-1 transitive
@@ -1199,10 +1199,15 @@ func TestE2E_WalkerConformanceTraversalFlags(t *testing.T) {
 	}
 }
 
-// TestE2E_WalkerLinuxBitIdentityRerun: every conformance walker
-// produces bit-stable output across 10 reruns of a non-trivial flag
-// combo. Phase 5 M5 widens from "--walker=linux" to all walkers in
-// conformanceWalkers().
+// TestE2E_WalkerBitIdentityRerun: every conformance walker (stdlib,
+// linux, +uring when -tags=uring) produces bit-stable output across
+// 10 reruns of a non-trivial flag combo. Phase 5 M5 widened this
+// from the Phase 4 "--walker=linux" single-walker check to all
+// walkers in conformanceWalkers().
+//
+// Test name keeps the Phase 4 "Linux" prefix as an alias for
+// backward compatibility — operators grepping for it should still
+// find this. The test's coverage is now N-walker.
 func TestE2E_WalkerLinuxBitIdentityRerun(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires linux walker; current GOOS=" + runtime.GOOS)
@@ -1237,19 +1242,23 @@ func TestE2E_WalkerLinuxBitIdentityRerun(t *testing.T) {
 	}
 }
 
-// TestE2E_IoUringEquivLinux: when -tags=uring is in play,
-// `dude --io-uring --json` produces byte-identical stable-subset
-// output to `dude --walker=linux --json` (because the uring walker
-// is structurally identical to the linux walker except for the
-// batched-statx path — same DirBatch shape, same dedup, same
-// rendering). PHASE_5.md M5 / DoD: "--io-uring default behavior".
+// TestE2E_IoUringEquivLinux: when -tags=uring is in play AND the
+// kernel actually supports io_uring + IORING_OP_STATX, `dude
+// --io-uring --json` produces byte-identical stable-subset output
+// to `dude --walker=linux --json` (because the uring walker is
+// structurally identical to the linux walker except for the batched-
+// statx path — same DirBatch shape, same dedup, same rendering).
+//
+// Also explicitly asserts that --io-uring did NOT silently fall back
+// to the linux walker (codex M5 finding #2): runs --verbose and
+// rejects stderr containing "io_uring unavailable."
+//
+// PHASE_5.md M5 / DoD: "--io-uring default behavior".
 func TestE2E_IoUringEquivLinux(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires linux walker; current GOOS=" + runtime.GOOS)
 	}
-	if !e2eUringEnabled {
-		t.Skip("uring backend not built into test binary; rebuild with -tags=uring")
-	}
+	requireE2EUringActuallyAvailable(t)
 	f := phase1Fixtures()[0]
 	built := f.spec().Build(t)
 	operands := f.operands(built.Root)
@@ -1257,12 +1266,15 @@ func TestE2E_IoUringEquivLinux(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	uringArgs := append([]string{"--io-uring", "--json"}, operands...)
+	uringArgs := append([]string{"--io-uring", "--verbose", "--json"}, operands...)
 	linuxArgs := append([]string{"--walker=linux", "--json"}, operands...)
 
-	uringOut, _, uringCode := runDudeBinary(ctx, t, uringArgs...)
+	uringOut, uringStderr, uringCode := runDudeBinary(ctx, t, uringArgs...)
 	if uringCode != 0 {
-		t.Fatalf("--io-uring: exit %d", uringCode)
+		t.Fatalf("--io-uring: exit %d stderr=%s", uringCode, uringStderr)
+	}
+	if strings.Contains(uringStderr, "io_uring unavailable") {
+		t.Fatalf("--io-uring silently fell back to linux walker: stderr=%s", uringStderr)
 	}
 	linuxOut, _, linuxCode := runDudeBinary(ctx, t, linuxArgs...)
 	if linuxCode != 0 {
