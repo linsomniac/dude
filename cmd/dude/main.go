@@ -39,6 +39,7 @@ type runOpts struct {
 	shallow      bool
 	exclude      []string
 	oneFS        bool
+	countLinks   bool
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -125,6 +126,7 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVar(&rootOpts.shallow, "shallow", false, "Don't roll up subdirectories")
 	rootCmd.Flags().StringArrayVar(&rootOpts.exclude, "exclude", nil, "Glob pattern; repeatable")
 	rootCmd.Flags().BoolVarP(&rootOpts.oneFS, "one-file-system", "x", false, "Skip subdirs on a different filesystem")
+	rootCmd.Flags().BoolVarP(&rootOpts.countLinks, "count-links", "l", false, "Count each hardlink (no dedup)")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -206,6 +208,7 @@ func runDude(args []string, out outputs) error {
 			ApparentSize: rootOpts.apparentSize,
 			RenderDepth:  1,
 			Shallow:      rootOpts.shallow,
+			CountLinks:   rootOpts.countLinks,
 		})
 		result, reduceErr = r.Run(ctx, sink, roots)
 	}()

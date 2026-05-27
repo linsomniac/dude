@@ -614,5 +614,48 @@ func TestOneFSFlagParse(t *testing.T) {
 	}
 }
 
+// TestCountLinksFlagBypassesDedup: -l makes every hardlink sighting
+// count its bytes (matches `du -l`). Build a hardlink fixture (two
+// paths sharing an inode); default mode dedups (Totals.Files=1,
+// Bytes=N), -l mode doesn't (Totals.Files=2, Bytes=2N).
+func TestCountLinksFlagBypassesDedup(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "a")
+	if err := os.WriteFile(base, []byte("shared"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(base, filepath.Join(dir, "b")); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (int64, int64) {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		if code := execute(args, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+			t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+		}
+		var doc struct {
+			Totals struct {
+				Files int64 `json:"files"`
+				Bytes int64 `json:"bytes"`
+			} `json:"totals"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.Totals.Files, doc.Totals.Bytes
+	}
+	dfiles, dbytes := run("--json", "--bytes", "--apparent-size", dir)
+	lfiles, lbytes := run("--json", "--bytes", "--apparent-size", "-l", dir)
+	if dfiles != 1 {
+		t.Errorf("default Files=%d; want 1 (hardlinks dedup'd)", dfiles)
+	}
+	if lfiles != 2 {
+		t.Errorf("-l Files=%d; want 2 (every sighting counted)", lfiles)
+	}
+	if lbytes != 2*dbytes {
+		t.Errorf("-l Bytes=%d; want 2× default (%d × 2 = %d)", lbytes, dbytes, 2*dbytes)
+	}
+}
+
 // Compile-time check that the test helpers are unexported but reachable.
 var _ io.Writer = (*failWriter)(nil)
