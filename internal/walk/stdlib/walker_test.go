@@ -1,0 +1,953 @@
+//go:build linux
+
+// The walker_test.go fixtures build *syscall.Stat_t directly to inject Dev /
+// Ino / Nlink / Blocks. Those struct field types diverge across unix
+// variants (Linux uses uint64, Darwin uses int32/uint16) so the injected-
+// error fixtures are Linux-only. Phase 1's primary target is Linux per
+// SPEC § 1; CI runs full tests only on Linux.
+
+package stdlib
+
+import (
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"go.uber.org/goleak"
+
+	"github.com/jafo/dude/internal/model"
+)
+
+// fakeDev / fakeNlink convert from the portable uint64/uint32 forms used in
+// the test fixtures to the syscall.Stat_t field types. On Linux both are
+// uint64; the conversion is a no-op (for Dev) or a widening cast (for
+// Nlink). The Darwin variant would need different conversions, which is
+// why the test file is //go:build linux.
+func fakeDev(d uint64) uint64   { return d }
+func fakeNlink(n uint32) uint64 { return uint64(n) }
+
+// drainSink reads all batches sent to sink into a slice. Returns once the
+// channel is closed.
+func drainSink(t *testing.T, sink chan model.ReducerInput) []model.DirBatch {
+	t.Helper()
+	var out []model.DirBatch
+	for ri := range sink {
+		b, ok := ri.(model.DirBatch)
+		if !ok {
+			t.Fatalf("non-DirBatch on sink: %T", ri)
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// runWalk runs WalkRoot to completion with a background drainer goroutine,
+// waits for the drainer to finish, and returns the collected batches plus
+// the WalkRoot return error. Safe for use as `batches, err := runWalk(...)`
+// — the drainer is fully reaped before this returns, so reading batches is
+// race-free.
+func runWalk(t *testing.T, w *Walker, ctx context.Context, opts model.WalkOptions, root model.RootSpec) ([]model.DirBatch, error) {
+	t.Helper()
+	sink := make(chan model.ReducerInput, 64)
+	done := make(chan struct{})
+	var batches []model.DirBatch
+	go func() {
+		defer close(done)
+		batches = drainSink(t, sink)
+	}()
+	err := w.WalkRoot(ctx, opts, root, sink)
+	close(sink)
+	<-done
+	return batches, err
+}
+
+// statForRoot stats the on-disk path and returns a RootSpec.
+func statForRoot(t *testing.T, root string, idx int) model.RootSpec {
+	t.Helper()
+	fi, err := os.Lstat(root)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", root, err)
+	}
+	dev, ino, _, blocks, _ := statInfo(fi)
+	kind := classifyKind(fi)
+	return model.RootSpec{
+		Path:   root,
+		Idx:    idx,
+		Dev:    dev,
+		Ino:    ino,
+		Blocks: blocks,
+		Size:   fi.Size(),
+		Kind:   kind,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// FS-real tests. These exercise the production osDirSource via real syscalls.
+// Skipped under uid=0 where chmod-0 can't reproduce EACCES.
+// ---------------------------------------------------------------------------
+
+func TestWalkerOrdinaryTree(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	// /dir/a (regular file)
+	// /dir/b (regular file)
+	// /dir/sub/c
+	mustWriteFile(t, filepath.Join(dir, "a"), []byte("hello"))
+	mustWriteFile(t, filepath.Join(dir, "b"), []byte("world"))
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(dir, "sub", "c"), []byte("xyzzy"))
+
+	root := statForRoot(t, dir, 0)
+	w := NewWalker()
+	sink := make(chan model.ReducerInput, 16)
+	ctx := context.Background()
+
+	var batches []model.DirBatch
+	done := make(chan struct{})
+	go func() {
+		batches = drainSink(t, sink)
+		close(done)
+	}()
+
+	if err := w.WalkRoot(ctx, model.WalkOptions{Workers: 2}, root, sink); err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	close(sink)
+	<-done
+
+	// We expect 2 batches (one per directory walked): root with 2 entries +
+	// 1 subdir, sub with 1 entry + 0 subdirs.
+	if len(batches) != 2 {
+		t.Fatalf("got %d batches, want 2: %#v", len(batches), batches)
+	}
+	// Find root and sub batches.
+	var rootBatch, subBatch *model.DirBatch
+	for i := range batches {
+		switch batches[i].DirPath {
+		case dir:
+			rootBatch = &batches[i]
+		case filepath.Join(dir, "sub"):
+			subBatch = &batches[i]
+		}
+	}
+	if rootBatch == nil || subBatch == nil {
+		t.Fatalf("missing root or sub batch; got %+v", batches)
+	}
+	if rootBatch.SubdirCount != 1 {
+		t.Errorf("root SubdirCount = %d; want 1", rootBatch.SubdirCount)
+	}
+	if len(rootBatch.Entries) != 2 {
+		t.Errorf("root has %d entries; want 2 (a, b)", len(rootBatch.Entries))
+	}
+	if subBatch.SubdirCount != 0 {
+		t.Errorf("sub SubdirCount = %d; want 0", subBatch.SubdirCount)
+	}
+	if len(subBatch.Entries) != 1 {
+		t.Errorf("sub has %d entries; want 1 (c)", len(subBatch.Entries))
+	}
+	if rootBatch.Continued || subBatch.Continued {
+		t.Errorf("Continued should be false on terminal batches")
+	}
+}
+
+func TestWalkerEmptyTree(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	root := statForRoot(t, dir, 0)
+
+	w := NewWalker()
+	sink := make(chan model.ReducerInput, 4)
+	ctx := context.Background()
+
+	var batches []model.DirBatch
+	done := make(chan struct{})
+	go func() {
+		batches = drainSink(t, sink)
+		close(done)
+	}()
+
+	if err := w.WalkRoot(ctx, model.WalkOptions{Workers: 1}, root, sink); err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	close(sink)
+	<-done
+
+	if len(batches) != 1 {
+		t.Fatalf("want 1 batch; got %d", len(batches))
+	}
+	b := batches[0]
+	if b.DirPath != dir {
+		t.Errorf("DirPath = %s; want %s", b.DirPath, dir)
+	}
+	if len(b.Entries) != 0 || b.SubdirCount != 0 {
+		t.Errorf("empty-dir batch has Entries=%d Subdir=%d; want both 0", len(b.Entries), b.SubdirCount)
+	}
+	if b.Continued {
+		t.Errorf("empty-dir batch should be Continued=false")
+	}
+}
+
+func TestWalkerExact4096Dir(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	// Create exactly 4096 regular files.
+	for i := 0; i < 4096; i++ {
+		mustWriteFile(t, filepath.Join(dir, "f"+itoa(i)), nil)
+	}
+	root := statForRoot(t, dir, 0)
+
+	w := NewWalker()
+	sink := make(chan model.ReducerInput, 4)
+	ctx := context.Background()
+
+	var batches []model.DirBatch
+	done := make(chan struct{})
+	go func() {
+		batches = drainSink(t, sink)
+		close(done)
+	}()
+
+	if err := w.WalkRoot(ctx, model.WalkOptions{Workers: 1}, root, sink); err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	close(sink)
+	<-done
+
+	// Expect: one Continued:true with 4096 entries, then one Continued:false
+	// with 0 entries (the tail of an exact-4096 enumeration).
+	if len(batches) != 2 {
+		t.Fatalf("want 2 batches for exact-4096 dir; got %d", len(batches))
+	}
+	if !batches[0].Continued || len(batches[0].Entries) != 4096 {
+		t.Errorf("first batch: Continued=%v Entries=%d; want true,4096", batches[0].Continued, len(batches[0].Entries))
+	}
+	if batches[1].Continued || len(batches[1].Entries) != 0 {
+		t.Errorf("final batch: Continued=%v Entries=%d; want false,0", batches[1].Continued, len(batches[1].Entries))
+	}
+}
+
+func TestWalkerChmod0SubdirEACCES(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	if os.Geteuid() == 0 {
+		t.Skip("running as root; chmod 0 doesn't restrict access")
+	}
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "ok"), []byte("ok"))
+	sub := filepath.Join(dir, "denied")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(sub, "hidden"), []byte("hidden"))
+	// Make denied unreadable; restore on cleanup.
+	if err := os.Chmod(sub, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+
+	var permCalls []string
+	w := NewWalker()
+	w.SetPermReporter(func(p string) { permCalls = append(permCalls, p) })
+
+	root := statForRoot(t, dir, 0)
+	sink := make(chan model.ReducerInput, 8)
+	ctx := context.Background()
+
+	var batches []model.DirBatch
+	done := make(chan struct{})
+	go func() {
+		batches = drainSink(t, sink)
+		close(done)
+	}()
+
+	if err := w.WalkRoot(ctx, model.WalkOptions{Workers: 1}, root, sink); err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	close(sink)
+	<-done
+
+	// Two batches: root (which lists `denied` as a subdir + `ok` as a file)
+	// and `denied` itself (with ErrUnreadable + PermDenied=1).
+	if len(batches) != 2 {
+		t.Fatalf("want 2 batches; got %d: %+v", len(batches), batches)
+	}
+	var deniedBatch *model.DirBatch
+	for i := range batches {
+		if batches[i].DirPath == sub {
+			deniedBatch = &batches[i]
+		}
+	}
+	if deniedBatch == nil {
+		t.Fatalf("missing denied-subdir batch: %+v", batches)
+	}
+	if !deniedBatch.ErrUnreadable {
+		t.Errorf("denied batch ErrUnreadable=false; want true")
+	}
+	if deniedBatch.Errs.PermDenied != 1 {
+		t.Errorf("denied batch PermDenied=%d; want 1", deniedBatch.Errs.PermDenied)
+	}
+	if len(permCalls) != 1 || permCalls[0] != sub {
+		t.Errorf("perm reporter called %v; want exactly [%s]", permCalls, sub)
+	}
+}
+
+func TestWalkerRootOpenENOENT(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	bogus := filepath.Join(t.TempDir(), "does-not-exist")
+	root := model.RootSpec{Path: bogus, Idx: 0, Kind: model.KindDir}
+	w := NewWalker()
+	sink := make(chan model.ReducerInput, 4)
+
+	// Drain in the background.
+	go func() {
+		for range sink {
+		}
+	}()
+
+	err := w.WalkRoot(context.Background(), model.WalkOptions{Workers: 1}, root, sink)
+	if err == nil {
+		t.Fatalf("WalkRoot returned nil; want a wrapped ENOENT")
+	}
+	if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("WalkRoot error = %v; want ENOENT-ish", err)
+	}
+	close(sink)
+}
+
+// ---------------------------------------------------------------------------
+// Injected-error tests via dirSource fake. These pin the error-classification
+// matrix that the FS-real layer can't reliably reproduce.
+// ---------------------------------------------------------------------------
+
+// fakeFS is a deterministic dirSource: each path's open and readdir behavior
+// is scripted via maps. Single-shot stuff is fine — only one job runs per
+// test in these unit tests.
+type fakeFS struct {
+	openErr      map[string]error // path → error to return from Open()
+	dirContents  map[string][]fakeEntry
+	dirReadErr   map[string]error // mid-readdir error (returned after the chunk that triggers it)
+	dirReadErrAt map[string]int   // entry index (0-based) at which to return dirReadErr; 0 = first call returns 0 entries + err; N = entry N's batch ends with err
+	lstatFor     map[string]fs.FileInfo
+	lstatErr     map[string]error
+}
+
+type fakeEntry struct {
+	name string
+	mode fs.FileMode
+}
+
+func (f *fakeFS) Open(path string) (dirHandle, error) {
+	if err, ok := f.openErr[path]; ok {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	entries, ok := f.dirContents[path]
+	if !ok {
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
+	}
+	return &fakeHandle{
+		entries:  entries,
+		midErr:   f.dirReadErr[path],
+		midErrAt: f.dirReadErrAt[path],
+	}, nil
+}
+
+func (f *fakeFS) Lstat(path string) (fs.FileInfo, error) {
+	if err, ok := f.lstatErr[path]; ok {
+		return nil, &os.PathError{Op: "lstat", Path: path, Err: err}
+	}
+	if fi, ok := f.lstatFor[path]; ok {
+		return fi, nil
+	}
+	return nil, &os.PathError{Op: "lstat", Path: path, Err: syscall.ENOENT}
+}
+
+type fakeHandle struct {
+	entries  []fakeEntry
+	cursor   int
+	midErr   error
+	midErrAt int // entry index at which the next ReadDir call yields midErr (after returning entries up to it)
+}
+
+func (h *fakeHandle) ReadDir(n int) ([]os.DirEntry, error) {
+	// Past the end: either fire a post-EOF injected error (one shot) or
+	// return io.EOF.
+	if h.cursor >= len(h.entries) {
+		if h.midErr != nil && h.midErrAt >= len(h.entries) {
+			err := h.midErr
+			h.midErr = nil
+			return nil, err
+		}
+		return nil, io.EOF
+	}
+	end := h.cursor + n
+	if end > len(h.entries) {
+		end = len(h.entries)
+	}
+	// Injected error mid-chunk: truncate the chunk and return the error
+	// (one shot).
+	if h.midErr != nil && h.midErrAt >= h.cursor && h.midErrAt < end {
+		out := make([]os.DirEntry, 0, h.midErrAt-h.cursor)
+		for i := h.cursor; i < h.midErrAt; i++ {
+			out = append(out, &fakeDirEntry{e: h.entries[i]})
+		}
+		h.cursor = h.midErrAt
+		err := h.midErr
+		h.midErr = nil
+		return out, err
+	}
+	// Normal chunk.
+	out := make([]os.DirEntry, 0, end-h.cursor)
+	for i := h.cursor; i < end; i++ {
+		out = append(out, &fakeDirEntry{e: h.entries[i]})
+	}
+	h.cursor = end
+	// If we just hit the natural end and a post-EOF error is queued, fire
+	// it alongside the chunk (matches Go's ReadDir semantics: non-empty
+	// chunk + io.EOF together is allowed; substituting EIO for EOF here is
+	// the closest analog).
+	if end == len(h.entries) {
+		if h.midErr != nil && h.midErrAt >= len(h.entries) {
+			err := h.midErr
+			h.midErr = nil
+			return out, err
+		}
+		return out, io.EOF
+	}
+	return out, nil
+}
+
+func (h *fakeHandle) Close() error { return nil }
+
+type fakeDirEntry struct{ e fakeEntry }
+
+func (d *fakeDirEntry) Name() string               { return d.e.name }
+func (d *fakeDirEntry) IsDir() bool                { return d.e.mode.IsDir() }
+func (d *fakeDirEntry) Type() fs.FileMode          { return d.e.mode.Type() }
+func (d *fakeDirEntry) Info() (fs.FileInfo, error) { return nil, errors.New("not implemented") }
+
+// fakeFileInfo lets us hand a synthetic *syscall.Stat_t to statInfo.
+type fakeFileInfo struct {
+	name    string
+	size    int64
+	mode    fs.FileMode
+	statSys *syscall.Stat_t
+}
+
+func (f *fakeFileInfo) Name() string       { return f.name }
+func (f *fakeFileInfo) Size() int64        { return f.size }
+func (f *fakeFileInfo) Mode() fs.FileMode  { return f.mode }
+func (f *fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f *fakeFileInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f *fakeFileInfo) Sys() any           { return f.statSys }
+
+// makeFakeFile builds a fakeFileInfo for a regular file with given blocks/size.
+func makeFakeFile(name string, size, blocks int64, dev, ino uint64) *fakeFileInfo {
+	return &fakeFileInfo{
+		name: name,
+		size: size,
+		mode: 0o644,
+		statSys: &syscall.Stat_t{
+			Dev:    fakeDev(dev),
+			Ino:    ino,
+			Nlink:  fakeNlink(1),
+			Blocks: blocks,
+		},
+	}
+}
+
+func TestWalkerInjected_OpenEACCESNonRoot(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	// Root opens fine and lists one subdir "denied". Open(/denied) returns
+	// EACCES; expect a final batch with ErrUnreadable + PermDenied=1 and
+	// the perm reporter called.
+	parent := "/parent"
+	sub := "/parent/denied"
+	subFI := &fakeFileInfo{
+		name: "denied",
+		mode: fs.ModeDir, // chmod-0 simulated by openErr below; permissions on the FileInfo are irrelevant
+		statSys: &syscall.Stat_t{
+			Dev: fakeDev(1), Ino: 100, Nlink: fakeNlink(2), Blocks: 8,
+		},
+	}
+	f := &fakeFS{
+		openErr: map[string]error{sub: syscall.EACCES},
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "denied", mode: fs.ModeDir}},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			sub: subFI,
+		},
+	}
+	var permCalls []string
+	w := newWalkerWithSource(f)
+	w.SetPermReporter(func(p string) { permCalls = append(permCalls, p) })
+
+	root := model.RootSpec{
+		Path:   parent,
+		Idx:    0,
+		Dev:    1,
+		Ino:    1,
+		Blocks: 8,
+		Size:   4096,
+		Kind:   model.KindDir,
+	}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+
+	// Expect two batches: parent (Continued:false, 0 entries, 1 subdir) and
+	// denied (Continued:false, 0 entries, ErrUnreadable:true, PermDenied=1).
+	if len(batches) != 2 {
+		t.Fatalf("got %d batches; want 2", len(batches))
+	}
+	var deniedBatch *model.DirBatch
+	for i := range batches {
+		if batches[i].DirPath == sub {
+			deniedBatch = &batches[i]
+		}
+	}
+	if deniedBatch == nil {
+		t.Fatal("missing denied batch")
+	}
+	if !deniedBatch.ErrUnreadable {
+		t.Errorf("denied ErrUnreadable=false; want true")
+	}
+	if deniedBatch.Errs.PermDenied != 1 {
+		t.Errorf("denied PermDenied=%d; want 1", deniedBatch.Errs.PermDenied)
+	}
+	// Pre-stat'd dir self-bytes should be carried forward (blocks*512 = 8*512 = 4096).
+	if deniedBatch.DirBytes != 8*512 {
+		t.Errorf("denied DirBytes=%d; want %d", deniedBatch.DirBytes, 8*512)
+	}
+	if len(permCalls) != 1 {
+		t.Errorf("perm reporter called %d times; want 1", len(permCalls))
+	}
+}
+
+func TestWalkerInjected_OpenENOENTNonRoot(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/parent"
+	sub := "/parent/vanished"
+	subFI := &fakeFileInfo{
+		name: "vanished",
+		mode: fs.ModeDir | 0o755,
+		statSys: &syscall.Stat_t{
+			Dev: fakeDev(1), Ino: 100, Nlink: fakeNlink(2), Blocks: 8,
+		},
+	}
+	f := &fakeFS{
+		openErr: map[string]error{sub: syscall.ENOENT},
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "vanished", mode: fs.ModeDir}},
+		},
+		lstatFor: map[string]fs.FileInfo{sub: subFI},
+	}
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var van *model.DirBatch
+	for i := range batches {
+		if batches[i].DirPath == sub {
+			van = &batches[i]
+		}
+	}
+	if van == nil {
+		t.Fatal("missing vanished batch")
+	}
+	if van.ErrUnreadable {
+		t.Errorf("ENOENT must not set ErrUnreadable")
+	}
+	if van.Errs.NotFound != 1 || van.Errs.PermDenied != 0 {
+		t.Errorf("ENOENT classified as %+v; want NotFound=1", van.Errs)
+	}
+}
+
+func TestWalkerInjected_OpenENOENTRootFatal(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	root := "/missing"
+	f := &fakeFS{openErr: map[string]error{root: syscall.ENOENT}}
+	w := newWalkerWithSource(f)
+	_, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1},
+		model.RootSpec{Path: root, Idx: 0, Kind: model.KindDir})
+	if err == nil {
+		t.Fatal("WalkRoot returned nil; root-fatal expected")
+	}
+	if !errors.Is(err, syscall.ENOENT) {
+		t.Errorf("root error = %v; want ENOENT", err)
+	}
+}
+
+func TestWalkerInjected_PerEntryMetadataErrorClassification(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/parent"
+	// Three children: lstat returns EACCES, ENOENT, EIO respectively.
+	// They all get dropped; their errors accumulate into runningErrs and
+	// arrive on the final batch.
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {
+				{name: "perm", mode: 0o644},
+				{name: "gone", mode: 0o644},
+				{name: "io", mode: 0o644},
+			},
+		},
+		lstatErr: map[string]error{
+			"/parent/perm": syscall.EACCES,
+			"/parent/gone": syscall.ENOENT,
+			"/parent/io":   syscall.EIO,
+		},
+	}
+	var permCalls []string
+	w := newWalkerWithSource(f)
+	w.SetPermReporter(func(p string) { permCalls = append(permCalls, p) })
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batches) != 1 {
+		t.Fatalf("want 1 batch; got %d", len(batches))
+	}
+	got := batches[0].Errs
+	want := model.ErrCounts{PermDenied: 1, NotFound: 1, Other: 1}
+	if got != want {
+		t.Errorf("ErrCounts = %+v; want %+v", got, want)
+	}
+	if len(permCalls) != 1 || permCalls[0] != "/parent/perm" {
+		t.Errorf("perm reporter calls = %v; want [/parent/perm]", permCalls)
+	}
+}
+
+func TestWalkerInjected_ErrCountsResetBetweenContinuedBatches(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	// Build a fake with 5000 children. Inject a lstat EACCES on entry 100
+	// (so PermDenied=1 lands on the FIRST batch, which flushes at 4096).
+	// All 4095 other entries in the first 4096 process normally (one is
+	// lost to EACCES, so the first batch carries 4095 entries +
+	// PermDenied=1). The 4097..5000 range goes into the final batch with
+	// runningErrs RESET (Continued: true emit reset it). Final ErrCounts
+	// should be zero.
+	parent := "/p"
+	const N = 5000
+	entries := make([]fakeEntry, N)
+	lstatFor := make(map[string]fs.FileInfo, N)
+	lstatErr := make(map[string]error)
+	for i := 0; i < N; i++ {
+		name := "f" + itoa(i)
+		entries[i] = fakeEntry{name: name, mode: 0o644}
+		full := parent + "/" + name
+		if i == 100 {
+			lstatErr[full] = syscall.EACCES
+			continue
+		}
+		lstatFor[full] = makeFakeFile(name, 1024, 2, 1, uint64(1000+i))
+	}
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{parent: entries},
+		lstatFor:    lstatFor,
+		lstatErr:    lstatErr,
+	}
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First batch is Continued:true with 4096 entries and PermDenied=1.
+	// Final batch is Continued:false with the tail and PermDenied=0.
+	if len(batches) != 2 {
+		t.Fatalf("want 2 batches; got %d", len(batches))
+	}
+	if !batches[0].Continued || len(batches[0].Entries) != 4096 || batches[0].Errs.PermDenied != 1 {
+		t.Errorf("first batch: Continued=%v Entries=%d PermDenied=%d; want true,4096,1",
+			batches[0].Continued, len(batches[0].Entries), batches[0].Errs.PermDenied)
+	}
+	if batches[1].Continued {
+		t.Errorf("final batch Continued=true; want false")
+	}
+	// The first batch consumed entries 0..4095 (with entry 100 dropped),
+	// so it has 4095 entries... wait, no. The 4096-cap flush triggers when
+	// working has 4096 entries. So we keep adding entries (skipping the
+	// failed one) until working has 4096. That means entries 0..4096
+	// (inclusive of 4096 but skipping 100) — 4096 entries went into the
+	// first batch covering input range [0, 4097]. So 5000 - 4097 = 903
+	// entries remain.
+	if got := len(batches[1].Entries); got != N-4097 {
+		t.Errorf("final batch entries=%d; want %d", got, N-4097)
+	}
+	if batches[1].Errs.PermDenied != 0 {
+		t.Errorf("final batch PermDenied=%d; want 0 (errs reset after Continued emit)",
+			batches[1].Errs.PermDenied)
+	}
+}
+
+func TestWalkerInjected_ReaddirEACCESMidstreamNonRoot(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/parent"
+	sub := "/parent/sub"
+	// Root opens, lists sub. Sub opens, but readdir mid-stream returns
+	// EACCES at entry index 2 (after a few entries have been read).
+	subFI := &fakeFileInfo{
+		name: "sub", mode: fs.ModeDir | 0o755,
+		statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 200, Nlink: fakeNlink(2), Blocks: 8},
+	}
+	subContents := []fakeEntry{
+		{name: "a", mode: 0o644},
+		{name: "b", mode: 0o644},
+		{name: "c", mode: 0o644},
+		{name: "d", mode: 0o644},
+	}
+	subLstats := map[string]fs.FileInfo{
+		"/parent/sub/a": makeFakeFile("a", 10, 2, 1, 300),
+		"/parent/sub/b": makeFakeFile("b", 10, 2, 1, 301),
+		"/parent/sub/c": makeFakeFile("c", 10, 2, 1, 302),
+		"/parent/sub/d": makeFakeFile("d", 10, 2, 1, 303),
+	}
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "sub", mode: fs.ModeDir}},
+			sub:    subContents,
+		},
+		dirReadErr:   map[string]error{sub: syscall.EACCES},
+		dirReadErrAt: map[string]int{sub: 2},
+		lstatFor:     mergeLstats(map[string]fs.FileInfo{sub: subFI}, subLstats),
+	}
+	var permCalls []string
+	w := newWalkerWithSource(f)
+	w.SetPermReporter(func(p string) { permCalls = append(permCalls, p) })
+
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subBatch *model.DirBatch
+	for i := range batches {
+		if batches[i].DirPath == sub {
+			subBatch = &batches[i]
+		}
+	}
+	if subBatch == nil {
+		t.Fatal("missing sub batch")
+	}
+	if !subBatch.ErrUnreadable {
+		t.Errorf("sub ErrUnreadable=false; want true on 5b EACCES")
+	}
+	if subBatch.Errs.PermDenied != 1 {
+		t.Errorf("sub PermDenied=%d; want 1", subBatch.Errs.PermDenied)
+	}
+	// First 2 entries (a, b) should have been processed before the EACCES.
+	if len(subBatch.Entries) != 2 {
+		t.Errorf("sub Entries=%d; want 2 (a, b — read before EACCES)", len(subBatch.Entries))
+	}
+	if len(permCalls) != 1 || permCalls[0] != sub {
+		t.Errorf("perm reporter = %v; want [%s]", permCalls, sub)
+	}
+}
+
+func TestWalkerInjected_ReaddirEACCESMidstreamRootFatal(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/root"
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "a", mode: 0o644}, {name: "b", mode: 0o644}},
+		},
+		dirReadErr:   map[string]error{parent: syscall.EACCES},
+		dirReadErrAt: map[string]int{parent: 0},
+		lstatFor: map[string]fs.FileInfo{
+			"/root/a": makeFakeFile("a", 10, 2, 1, 1),
+			"/root/b": makeFakeFile("b", 10, 2, 1, 2),
+		},
+	}
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	_, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err == nil {
+		t.Fatal("root WalkRoot returned nil; want EACCES root-fatal")
+	}
+	if !errors.Is(err, syscall.EACCES) {
+		t.Errorf("root err = %v; want EACCES", err)
+	}
+}
+
+func TestWalkerInjected_ReaddirENOENTMidstreamNonRoot(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/parent"
+	sub := "/parent/sub"
+	subFI := &fakeFileInfo{
+		name: "sub", mode: fs.ModeDir | 0o755,
+		statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 200, Nlink: fakeNlink(2), Blocks: 8},
+	}
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "sub", mode: fs.ModeDir}},
+			sub:    {{name: "a", mode: 0o644}},
+		},
+		dirReadErr:   map[string]error{sub: syscall.ENOENT},
+		dirReadErrAt: map[string]int{sub: 1},
+		lstatFor: map[string]fs.FileInfo{
+			sub:             subFI,
+			"/parent/sub/a": makeFakeFile("a", 10, 2, 1, 5),
+		},
+	}
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subBatch *model.DirBatch
+	for i := range batches {
+		if batches[i].DirPath == sub {
+			subBatch = &batches[i]
+		}
+	}
+	if subBatch == nil {
+		t.Fatal("missing sub batch")
+	}
+	if subBatch.ErrUnreadable {
+		t.Errorf("5c ENOENT must not set ErrUnreadable")
+	}
+	if subBatch.Errs.NotFound != 1 {
+		t.Errorf("sub NotFound=%d; want 1", subBatch.Errs.NotFound)
+	}
+}
+
+func TestWalkerInjected_ReaddirOtherErrorMidstreamNonRoot(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/parent"
+	sub := "/parent/sub"
+	subFI := &fakeFileInfo{
+		name: "sub", mode: fs.ModeDir | 0o755,
+		statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: 200, Nlink: fakeNlink(2), Blocks: 8},
+	}
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {{name: "sub", mode: fs.ModeDir}},
+			sub:    {{name: "a", mode: 0o644}},
+		},
+		dirReadErr:   map[string]error{sub: syscall.EIO},
+		dirReadErrAt: map[string]int{sub: 1},
+		lstatFor: map[string]fs.FileInfo{
+			sub:             subFI,
+			"/parent/sub/a": makeFakeFile("a", 10, 2, 1, 5),
+		},
+	}
+	w := newWalkerWithSource(f)
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subBatch *model.DirBatch
+	for i := range batches {
+		if batches[i].DirPath == sub {
+			subBatch = &batches[i]
+		}
+	}
+	if subBatch == nil {
+		t.Fatal("missing sub batch")
+	}
+	if subBatch.Errs.Other != 1 {
+		t.Errorf("sub Other=%d; want 1 (EIO)", subBatch.Errs.Other)
+	}
+}
+
+func TestWalkerInjected_CancellationDuringWalk(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/p"
+	// Tree with a small fanout that gives the test time to cancel.
+	dirEntries := make([]fakeEntry, 50)
+	lstatFor := make(map[string]fs.FileInfo, 50)
+	for i := 0; i < 50; i++ {
+		name := "s" + itoa(i)
+		dirEntries[i] = fakeEntry{name: name, mode: fs.ModeDir}
+		lstatFor[parent+"/"+name] = &fakeFileInfo{
+			name: name, mode: fs.ModeDir | 0o755,
+			statSys: &syscall.Stat_t{Dev: fakeDev(1), Ino: uint64(100 + i), Nlink: fakeNlink(2), Blocks: 8},
+		}
+	}
+	dc := map[string][]fakeEntry{parent: dirEntries}
+	for i := 0; i < 50; i++ {
+		dc[parent+"/s"+itoa(i)] = nil // empty
+	}
+	f := &fakeFS{
+		dirContents: dc,
+		lstatFor:    lstatFor,
+	}
+	w := newWalkerWithSource(f)
+
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8, Kind: model.KindDir}
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Unbuffered sink: drainer goroutine reads it; outer goroutine cancels
+	// after a brief delay so the walk is in flight when cancel fires.
+	sink := make(chan model.ReducerInput)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range sink {
+			// don't bother collecting; we only need to know the workers
+			// honor cancellation without leaking or panicking.
+		}
+	}()
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		cancel()
+	}()
+	err := w.WalkRoot(ctx, model.WalkOptions{Workers: 2}, root, sink)
+	close(sink)
+	<-done
+	// Either nil (work finished before cancel) or context.Canceled — both
+	// valid; what matters is no goroutine leak and no panic.
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Errorf("WalkRoot err = %v; want nil or context.Canceled", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+func mustWriteFile(t *testing.T, path string, content []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func mergeLstats(a, b map[string]fs.FileInfo) map[string]fs.FileInfo {
+	out := make(map[string]fs.FileInfo, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
