@@ -898,5 +898,38 @@ func TestColorInvalidValueExitsOne(t *testing.T) {
 	}
 }
 
+func TestQuietProducesNoStderr(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--quiet", "--progress=always", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("--quiet --progress=always wrote to stderr (--quiet must always win):\n%s", stderr.String())
+	}
+}
+
+func TestInvalidProgressValueExitsOne(t *testing.T) {
+	for _, val := range []string{"--progress=on", "--progress=", "--progress=bogus"} {
+		val := val
+		t.Run(val, func(t *testing.T) {
+			resetFlags()
+			dir := t.TempDir()
+			var stdout, stderr bytes.Buffer
+			code := execute([]string{val, dir}, outputs{stdout: &stdout, stderr: &stderr})
+			if code != 1 {
+				t.Errorf("%s exit=%d; want 1", val, code)
+			}
+			if !strings.Contains(stderr.String(), "invalid --progress") {
+				t.Errorf("%s stderr missing 'invalid --progress'; got: %q", val, stderr.String())
+			}
+		})
+	}
+}
+
 // Compile-time check that the test helpers are unexported but reachable.
 var _ io.Writer = (*failWriter)(nil)

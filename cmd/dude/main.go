@@ -17,6 +17,7 @@ import (
 
 	"github.com/jafo/dude/internal/console"
 	"github.com/jafo/dude/internal/model"
+	"github.com/jafo/dude/internal/progress"
 	"github.com/jafo/dude/internal/reduce"
 	"github.com/jafo/dude/internal/render"
 	"github.com/jafo/dude/internal/units"
@@ -42,6 +43,8 @@ type runOpts struct {
 	countLinks     bool
 	followSymlinks bool
 	color          string
+	quiet          bool
+	progress       string
 }
 
 // rootOpts is the program-wide options struct backing the flag set.
@@ -131,6 +134,8 @@ func buildRootCmd(out outputs) *cobra.Command {
 	rootCmd.Flags().BoolVarP(&rootOpts.countLinks, "count-links", "l", false, "Count each hardlink (no dedup)")
 	rootCmd.Flags().BoolVarP(&rootOpts.followSymlinks, "dereference", "L", false, "Follow symlinks (du -L)")
 	rootCmd.Flags().StringVar(&rootOpts.color, "color", "auto", "Color mode: auto|always|never")
+	rootCmd.Flags().BoolVarP(&rootOpts.quiet, "quiet", "q", false, "Suppress progress UI")
+	rootCmd.Flags().StringVar(&rootOpts.progress, "progress", "auto", "Progress mode: auto|always|never")
 
 	rootCmd.SetOut(out.stdout)
 	rootCmd.SetErr(out.stderr)
@@ -164,6 +169,11 @@ func runDude(args []string, out outputs) error {
 		_, _ = fmt.Fprintln(out.stderr, err.Error())
 		return &exitCodeError{code: 1, err: err}
 	}
+	progressMode, err := parseProgressMode(rootOpts.progress)
+	if err != nil {
+		_, _ = fmt.Fprintln(out.stderr, err.Error())
+		return &exitCodeError{code: 1, err: err}
+	}
 	if len(args) == 0 {
 		args = []string{"."}
 	}
@@ -184,7 +194,31 @@ func runDude(args []string, out outputs) error {
 	}
 
 	// Step 5: console writer, walker options.
-	cw := console.New(out.stdout, out.stderr, false /* isTTY: Phase 2 wires this */, rootOpts.verbose)
+	stderrIsTTY := render.StderrIsTerminal()
+	cw := console.New(out.stdout, out.stderr, stderrIsTTY, rootOpts.verbose)
+	// Progress instantiation precedence (PHASE_2.md § 4.10 step 3 / § 6.7):
+	//   --quiet || --verbose       → progress nil (always suppressed)
+	//   --progress=never           → nil
+	//   --progress=always          → New + force
+	//   --progress=auto (default)  → New iff stderrIsTTY else nil
+	var prog *progress.Progress
+	switch {
+	case rootOpts.quiet || rootOpts.verbose:
+		prog = nil
+	case progressMode == progressNever:
+		prog = nil
+	case progressMode == progressAlways:
+		prog = progress.New(cw)
+		cw.SetForceProgress(true)
+	default: // progressAuto
+		if stderrIsTTY {
+			prog = progress.New(cw)
+		}
+	}
+	if prog != nil {
+		prog.Start()
+		defer prog.Stop() // belt-and-suspenders for panic / early-exit
+	}
 	walkOpts := model.WalkOptions{
 		Workers:        rootOpts.workers,
 		ApparentSize:   rootOpts.apparentSize,
@@ -212,6 +246,13 @@ func runDude(args []string, out outputs) error {
 		result    *reduce.Result
 		reduceErr error
 	)
+	// Note: ReducerOptions.Progress is the interface ProgressHook; a
+	// typed nil *progress.Progress wrapped in the interface would be
+	// non-nil. Guard explicitly.
+	var progHook reduce.ProgressHook
+	if prog != nil {
+		progHook = prog
+	}
 	go func() {
 		defer close(reducerDone)
 		r := reduce.New(reduce.ReducerOptions{
@@ -219,6 +260,7 @@ func runDude(args []string, out outputs) error {
 			RenderDepth:  1,
 			Shallow:      rootOpts.shallow,
 			CountLinks:   rootOpts.countLinks,
+			Progress:     progHook,
 		})
 		result, reduceErr = r.Run(ctx, sink, roots)
 	}()
@@ -271,6 +313,16 @@ func runDude(args []string, out outputs) error {
 		return &exitCodeError{code: 1, err: reduceErr}
 	}
 
+	// Stop the progress ticker BEFORE rendering. A deferred Stop()
+	// fires only at function return — after the renderer has already
+	// written to stdout — and a final ticker fire could splat
+	// `\r\x1b[2K…` over the rendered table. This explicit call is the
+	// documented synchronization barrier (PHASE_2.md § 4.5 / § 4.10);
+	// the defer at instantiation covers panic / early-exit only.
+	if prog != nil {
+		prog.Stop()
+	}
+
 	// Step 11: render.
 	normalizedOperands := make([]string, len(roots))
 	for i, rd := range roots {
@@ -314,6 +366,28 @@ func renderResult(w io.Writer, result *reduce.Result, operands []string, sortOpt
 		Color:       colorMode,
 		StdoutIsTTY: render.StdoutIsTerminal(),
 	}, startedAt)
+}
+
+// progressMode is the parsed `--progress=...` value.
+type progressMode int
+
+const (
+	progressAuto progressMode = iota
+	progressAlways
+	progressNever
+)
+
+func parseProgressMode(s string) (progressMode, error) {
+	switch s {
+	case "auto":
+		return progressAuto, nil
+	case "always":
+		return progressAlways, nil
+	case "never":
+		return progressNever, nil
+	default:
+		return progressAuto, fmt.Errorf("invalid --progress=%q (want: auto|always|never)", s)
+	}
 }
 
 // chooseUnitsMode picks the flat-renderer display format. --bytes wins

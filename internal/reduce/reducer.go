@@ -25,6 +25,19 @@ type ReducerOptions struct {
 	RenderDepth int
 	// Shallow (Phase 2) skips Phase C rollup.
 	Shallow bool
+	// Progress is an opt-in per-entry progress driver. Phase A calls
+	// AddEntry / AddErrs / AddDir as batches stream in. Nil disables
+	// (PHASE_2.md § 4.4.2 / § 4.5).
+	Progress ProgressHook
+}
+
+// ProgressHook is the subset of *progress.Progress the reducer uses.
+// Defined here as an interface so internal/reduce has no dependency on
+// internal/progress (which is a leaf package).
+type ProgressHook interface {
+	AddEntry(bytes int64)
+	AddErrs(errs model.ErrCounts)
+	AddDir(path string)
 }
 
 // RootDescriptor pairs a user-supplied operand string with its post-stat
@@ -259,6 +272,12 @@ func (r *Reducer) handleDirBatch(b model.DirBatch) {
 			r.leafInodes[li] = rec
 		}
 		rec.Sightings = append(rec.Sightings, model.LeafSighting{Leaf: leaf, RootIdx: b.RootIdx})
+
+		// Phase 2 progress hook: per-entry counters update as entries
+		// stream in (incremental visibility for big-dir batches).
+		if r.opts.Progress != nil {
+			r.opts.Progress.AddEntry(e.Bytes)
+		}
 	}
 
 	// Step 5: aggregate ErrCounts. ErrCounts.PermDenied is the
@@ -267,10 +286,19 @@ func (r *Reducer) handleDirBatch(b model.DirBatch) {
 	r.totals.NotFound += int64(b.Errs.NotFound)
 	r.totals.OtherErrors += int64(b.Errs.Other)
 
+	// Phase 2 progress hook: per-batch error trio (surfaces as the
+	// scanning line accrues "47 unreadable · 3 disappeared · ..." live).
+	if r.opts.Progress != nil && (b.Errs.PermDenied|b.Errs.NotFound|b.Errs.Other) != 0 {
+		r.opts.Progress.AddErrs(b.Errs)
+	}
+
 	// Dir count: 1 per dir, only on the final (Continued: false) batch
 	// — so a 4096-split big dir still counts as one dir.
 	if !b.Continued {
 		r.totals.Dirs++
+		if r.opts.Progress != nil {
+			r.opts.Progress.AddDir(b.DirPath)
+		}
 	}
 }
 

@@ -270,6 +270,52 @@ func TestE2E_DereferenceDuParity(t *testing.T) {
 	}
 }
 
+// TestE2E_ProgressAlwaysForcesIntoPipe: --progress=always writes the
+// `\r\x1b[2K` redraw bytes to stderr even when stderr is a pipe (not a
+// TTY). PHASE_2.md § 4.6 deliberate override (matches `ls --color=
+// always`-style explicit opt-in).
+func TestE2E_ProgressAlwaysForcesIntoPipe(t *testing.T) {
+	// Build a fixture large enough that the walk lasts >100ms so the
+	// ticker fires at least once.
+	dir := t.TempDir()
+	for i := 0; i < 8000; i++ {
+		full := filepath.Join(dir, fmt.Sprintf("f%05d", i))
+		if err := os.WriteFile(full, []byte{0x00}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, stderr, code := runDudeBinary(ctx, t, "--progress=always", dir)
+	if code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+	if !strings.Contains(stderr, "\x1b[2K") {
+		t.Errorf("--progress=always into pipe: missing redraw bytes on stderr (got %d bytes)", len(stderr))
+	}
+	if !strings.Contains(stderr, "scanning:") {
+		t.Errorf("--progress=always: missing 'scanning:' prefix in progress line\n%s", stderr)
+	}
+}
+
+// TestE2E_QuietBeatsProgressAlways: --quiet must always suppress, even
+// if --progress=always was passed. PHASE_2.md § 4.10 step 3 precedence.
+func TestE2E_QuietBeatsProgressAlways(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, stderr, code := runDudeBinary(ctx, t, "--quiet", "--progress=always", dir)
+	if code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+	if stderr != "" {
+		t.Errorf("--quiet --progress=always wrote to stderr:\n%s", stderr)
+	}
+}
+
 // TestE2E_ColorMatrix: subprocess-level color checks. The subprocess
 // runner pipes stdout to a buffer (genuinely non-TTY), so --color=auto
 // MUST yield plain output and --color=always MUST yield ANSI even on
