@@ -388,6 +388,91 @@ func TestReducerFileRootEntryApparent(t *testing.T) {
 	}
 }
 
+// TestReducerTotalsAggregateBytesAndFiles: Result.Totals.Bytes and
+// Result.Totals.Files are populated from each root's Phase C rollup
+// (PHASE_1.md § 4.5 / § 4.7 footer contract). Without this, the footer
+// would report 0 even though the section totals are correct.
+func TestReducerTotalsAggregateBytesAndFiles(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/a", Spec: model.RootSpec{Path: "/a", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+		{Operand: "/b", Spec: model.RootSpec{Path: "/b", Idx: 1, Dev: 1, Ino: 200, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/a", DirDev: 1, DirIno: 100, DirBytes: 4096, RootIdx: 0, Depth: 0, Continued: false, Entries: []model.Entry{
+			{Name: "x", Kind: model.KindFile, Dev: 1, Ino: 300, Bytes: 100},
+		}},
+		model.DirBatch{DirPath: "/b", DirDev: 1, DirIno: 200, DirBytes: 4096, RootIdx: 1, Depth: 0, Continued: false, Entries: []model.Entry{
+			{Name: "y", Kind: model.KindFile, Dev: 1, Ino: 301, Bytes: 200},
+		}},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	wantBytes := int64(4096 + 100 + 4096 + 200)
+	if res.Totals.Bytes != wantBytes {
+		t.Errorf("Totals.Bytes = %d; want %d (sum of /a + /b rolled-up bytes)", res.Totals.Bytes, wantBytes)
+	}
+	if res.Totals.Files != 2 {
+		t.Errorf("Totals.Files = %d; want 2", res.Totals.Files)
+	}
+}
+
+// TestReducerUnstartedOverlapKeepsAttributedToNegOne: an overlapping
+// operand /r/sub whose walk was cancelled before it started must still
+// render with AttributedTo=-1 even though /r already populated the
+// dirInodes sighting for the same inode (PHASE_1.md § 4.5 unstarted-root
+// clause).
+func TestReducerUnstartedOverlapKeepsAttributedToNegOne(t *testing.T) {
+	const (
+		dev          = uint64(1)
+		inoR, inoS   = uint64(100), uint64(200)
+		selfR, selfS = int64(4096), int64(4096)
+	)
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: dev, Ino: inoR, Kind: model.KindDir}},
+		{Operand: "/r/sub", Spec: model.RootSpec{Path: "/r/sub", Idx: 1, Dev: dev, Ino: inoS, Kind: model.KindDir}},
+	}
+	// Only root 0 emits batches; root 1 is "unstarted".
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: dev, DirIno: inoR, DirBytes: selfR, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 1},
+		model.DirBatch{DirPath: "/r/sub", DirDev: dev, DirIno: inoS, DirBytes: selfS, RootIdx: 0, Depth: 1, Continued: false},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	// Root 0 owns its own inode.
+	if got := res.Roots[0].AttributedTo; got != -1 {
+		t.Errorf("root 0 AttributedTo = %d; want -1", got)
+	}
+	// Root 1 was unstarted — even though root 0's walk populated the
+	// dirInodes sighting for S, root 1 itself never registered → stays -1.
+	if got := res.Roots[1].AttributedTo; got != -1 {
+		t.Errorf("root 1 AttributedTo = %d; want -1 (unstarted root)", got)
+	}
+}
+
+// TestReducerCountLinksClearsAttribution: under -l (CountLinks), no root
+// is "attributed to" another — every overlapping sighting owns its
+// bytes fully, so AttributedTo stays -1 for all (SPEC § 3.2, § 6.5).
+func TestReducerCountLinksClearsAttribution(t *testing.T) {
+	const (
+		dev          = uint64(1)
+		inoR, inoS   = uint64(100), uint64(200)
+		selfR, selfS = int64(4096), int64(4096)
+	)
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: dev, Ino: inoR, Kind: model.KindDir}},
+		{Operand: "/r/sub", Spec: model.RootSpec{Path: "/r/sub", Idx: 1, Dev: dev, Ino: inoS, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: dev, DirIno: inoR, DirBytes: selfR, RootIdx: 0, Depth: 0, Continued: false, SubdirCount: 1},
+		model.DirBatch{DirPath: "/r/sub", DirDev: dev, DirIno: inoS, DirBytes: selfS, RootIdx: 0, Depth: 1, Continued: false},
+		model.DirBatch{DirPath: "/r/sub", DirDev: dev, DirIno: inoS, DirBytes: selfS, RootIdx: 1, Depth: 0, Continued: false},
+	}
+	res := feed(t, reduce.ReducerOptions{RenderDepth: 1, CountLinks: true}, roots, batches)
+	for i, ri := range res.Roots {
+		if ri.AttributedTo != -1 {
+			t.Errorf("root %d AttributedTo = %d under -l; want -1 (every sighting fully owns)", i, ri.AttributedTo)
+		}
+	}
+}
+
 // TestReducerSpecialRootEntryApparent: a special-file (FIFO) root in
 // apparent mode has 0 bytes.
 func TestReducerSpecialRootEntryApparent(t *testing.T) {

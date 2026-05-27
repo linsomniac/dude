@@ -150,6 +150,14 @@ func (r *Reducer) Run(ctx context.Context, sink <-chan model.ReducerInput, roots
 		}
 	}
 
+	// Aggregate run-wide Bytes / Files from each root's rolled-up totals
+	// (PHASE_1.md § 4.5: Totals.Bytes / Files are the source of truth for
+	// the footer + JSON totals). Errors and Dirs were rolled up in Phase A.
+	for _, ri := range r.rootInfo {
+		r.totals.Bytes += ri.Node.Bytes
+		r.totals.Files += ri.Node.Files
+	}
+
 	return &Result{
 		Roots:       r.rootInfo,
 		Totals:      r.totals,
@@ -346,14 +354,32 @@ func (r *Reducer) phaseB2() {
 // computeAttributedTo fills RootInfo.AttributedTo for every root by
 // consulting the (still-populated) inode maps. MUST run before the maps
 // are dropped.
+//
+// Under -l (CountLinks) owner selection is skipped (every sighting is
+// fully credited per SPEC § 3.2 / § 6.5), so no root is ever "attributed
+// to" another — AttributedTo stays -1 for all.
+//
+// AIDEV-NOTE: this verifies the *current* root actually has a sighting
+// in the rec before computing attribution. Otherwise an overlapping
+// operand that never started (cancellation arrived before its walk)
+// could be wrongly labeled as attributed to the operand that DID walk
+// its inode — see PHASE_1.md § 4.5 "unstarted root" clause.
 func (r *Reducer) computeAttributedTo() {
+	if r.opts.CountLinks {
+		return
+	}
 	for i, ri := range r.rootInfo {
 		di := model.DevIno{Dev: ri.Spec.Dev, Ino: ri.Spec.Ino}
 		switch ri.Spec.Kind {
 		case model.KindDir:
 			rec, ok := r.dirInodes[di]
 			if !ok || len(rec.Sightings) == 0 {
-				// Unstarted root or cancelled before any batch arrived.
+				continue // unstarted root
+			}
+			// Confirm root i has its own sighting in the rec. A
+			// successful overlapping walk by an earlier root may have
+			// populated the rec without this root ever starting.
+			if !hasDirSighting(rec.Sightings, i) {
 				continue
 			}
 			owner := argminDirSighting(rec.Sightings)
@@ -365,12 +391,33 @@ func (r *Reducer) computeAttributedTo() {
 			if !ok || len(rec.Sightings) == 0 {
 				continue
 			}
+			if !hasLeafSighting(rec.Sightings, i) {
+				continue
+			}
 			owner := argminLeafSighting(rec.Sightings)
 			if owner.RootIdx != i {
 				r.rootInfo[i].AttributedTo = owner.RootIdx
 			}
 		}
 	}
+}
+
+func hasDirSighting(s []model.DirSighting, rootIdx int) bool {
+	for _, x := range s {
+		if x.RootIdx == rootIdx {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLeafSighting(s []model.LeafSighting, rootIdx int) bool {
+	for _, x := range s {
+		if x.RootIdx == rootIdx {
+			return true
+		}
+	}
+	return false
 }
 
 // pruneLeaves drops out-of-window leaves from every DirNode. For Phase 1
