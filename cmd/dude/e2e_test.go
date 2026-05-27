@@ -1143,16 +1143,20 @@ func TestE2E_WalkerConformanceMatrix(t *testing.T) {
 }
 
 // TestE2E_WalkerConformanceTraversalFlags: cross-walker byte-identity
-// for -L / -l / -L+--shallow combos against the Phase 2 fixture suite
-// that exercises each. -x is not covered here (no portable
-// cross-device fixture); the M5 fixup may add a privileged or
-// seam-based check.
+// for -L / -l / -x / combinations against the Phase 2 fixture suite.
+// All fixtures live on a single filesystem, so the -x check is a
+// no-op on the actual traversal — but the FLAG itself must produce
+// byte-identical output across walkers (catches any divergence in
+// the -x guard implementation). Cross-device behavior is covered by
+// the per-walker unit tests (internal/walk/linux/walker_edge_test.go's
+// TestWalker_OneFS_* via the statAtFn seam; stdlib has its own
+// equivalent in stdlib/walker_test.go).
 func TestE2E_WalkerConformanceTraversalFlags(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
 	}
 	if testing.Short() {
-		t.Skip("skipping cross-walker traversal-flags matrix (80 subprocess pairs) in -short mode")
+		t.Skip("skipping cross-walker traversal-flags matrix in -short mode")
 	}
 	combos := []struct {
 		name  string
@@ -1160,9 +1164,13 @@ func TestE2E_WalkerConformanceTraversalFlags(t *testing.T) {
 	}{
 		{"L", []string{"-L"}},
 		{"l", []string{"-l"}},
+		{"x", []string{"-x"}},
 		{"L+shallow", []string{"-L", "--shallow"}},
 		{"l+shallow", []string{"-l", "--shallow"}},
 		{"L+l", []string{"-L", "-l"}},
+		{"L+x", []string{"-L", "-x"}},
+		{"l+x", []string{"-l", "-x"}},
+		{"L+l+x", []string{"-L", "-l", "-x"}},
 	}
 	for _, f := range allFixtures() {
 		f := f

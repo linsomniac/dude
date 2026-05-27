@@ -13,8 +13,10 @@
   STATX_BLOCKS`, equal to `STATX_BASIC_STATS|STATX_BLOCKS` minus
   times/uid/gid). Per-worker reusable `getdentsBuf` + `statxBuf` allocated
   once on `workerLoop` entry, reused across every directory the worker
-  processes; no `sync.Pool`, no per-entry allocation beyond the
-  unavoidable `string(d_name)` + amortized `[]model.Entry` slice grow.
+  processes; no `sync.Pool`. Per-entry allocations are reduced relative
+  to stdlib but not zero — `string(d_name)`, `unix.Statx`'s internal
+  `BytePtrFromString(name)` wrapper allocation, and the amortized
+  `[]model.Entry` slice grow all remain.
 - Statx availability probe at `WalkRoot` start: a single
   `unix.Statx(AT_FDCWD, "/", 0, 0, &probe)` call fails-fast with
   `ENOSYS` on pre-4.11 kernels or under seccomp filtering, prompting
@@ -90,12 +92,14 @@
 - New dependency: `golang.org/x/sys v0.45.0` (BSD-3-Clause).
 - `bench/walker_bench_test.go` behind `//go:build linux && benchwalk`:
   opt-in throughput benchmarks. `go test -tags=benchwalk -bench=BenchmarkWalker
-  ./bench/...` measures both walkers against a generated synthetic tree.
-  Smoke run on 10k-file / 500-dir fixture: linux walker ~2.2× faster
-  than stdlib with ~50% fewer allocations (in line with SPEC § 12's
-  tracked ~3-5× goal on the 1M-file reference dataset). NOT run by
-  CI (the benchwalk tag means `go test ./bench/...` matches no
-  packages without `-tags=benchwalk`).
+  ./bench/...` measures the two walkers head-to-head against a generated
+  synthetic tree (NOT against `du -sh` — SPEC § 12's tracked goal vs `du`
+  is an operator-run measurement on a dedicated bench host with a
+  1M-file reference dataset). Smoke run on 10k-file / 500-dir fixture
+  on a dev box: linux walker ~2.2× faster than stdlib, with about 25%
+  fewer allocations per WalkRoot (45k vs 60k). NOT run by CI (the
+  benchwalk tag means `go test ./bench/...` matches no packages without
+  `-tags=benchwalk`).
 - Macos / non-linux builds still compile cleanly (`GOOS=darwin go
   build ./...`); the linux walker is not imported on non-linux
   thanks to the `cmd/dude/walker_linux.go` / `walker_other.go`
