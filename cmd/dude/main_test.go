@@ -1352,37 +1352,30 @@ func TestWalkerFlagInvalid(t *testing.T) {
 	}
 }
 
-// TestIoUringFlagParses: --io-uring registers and parses as a boolean.
-// The flag value itself just sets rootOpts.ioUring; resolveWalker
-// uses it. We don't exercise the full walk path here (covered by the
-// e2e tests in M5 + the resolve_walker_test.go unit tests).
+// TestIoUringFlagParses: --io-uring registers (so cobra parses it
+// without "unknown flag") and rootOpts.ioUring is true afterward.
+// This is a PARSE-ONLY test: we use --help to short-circuit the
+// full walk path. Runtime behavior (probe success/fail, real walk)
+// is covered by the M5 E2E tests.
+//
+// PHASE_5.md M4 + codex M4 finding #2: keep parse coverage in
+// main_test.go; keep runtime coverage in e2e_test.go.
 func TestIoUringFlagParses(t *testing.T) {
 	resetFlags()
-	dir := t.TempDir()
-	args := []string{"--io-uring", dir}
 	var stdout, stderr bytes.Buffer
-	// We expect either exit 0 (linux+uring build), or exit 1 with the
-	// "rebuild with -tags=uring" or "only available on linux" error
-	// (other builds). Both confirm the flag was parsed and routed.
-	code := execute(args, outputs{stdout: &stdout, stderr: &stderr})
+	// --help exits 0 after printing help text, regardless of the
+	// other flags' values. We use it as a no-op short-circuit so
+	// the flag-parse path runs but the walker dispatch never does.
+	code := execute([]string{"--io-uring", "--help"}, outputs{stdout: &stdout, stderr: &stderr})
+	if code != 0 {
+		t.Fatalf("exit=%d; want 0. stderr=%q", code, stderr.String())
+	}
 	if !rootOpts.ioUring {
 		t.Errorf("rootOpts.ioUring = false; want true after --io-uring")
 	}
-	stderrStr := stderr.String()
-	switch code {
-	case 0:
-		// linux+uring build: succeeded. Confirm by ioUring=true.
-	case 1:
-		// Either non-linux ("only available on linux") or no-tag
-		// build ("rebuild with -tags=uring"). Both are valid
-		// outcomes for this test — what we're verifying is that the
-		// flag REGISTERED, not the platform plumbing.
-		if !strings.Contains(stderrStr, "only available on linux") &&
-			!strings.Contains(stderrStr, "rebuild with -tags=uring") {
-			t.Errorf("exit=1 but stderr doesn't carry the documented error: %q", stderrStr)
-		}
-	default:
-		t.Errorf("exit=%d; want 0 or 1. stderr=%q", code, stderrStr)
+	// --help output should list --io-uring in the flag block.
+	if !strings.Contains(stdout.String(), "--io-uring") {
+		t.Errorf("--help output missing --io-uring; got: %q", stdout.String())
 	}
 }
 

@@ -39,6 +39,20 @@ jobs:
         run: go test ./...
       - name: Race
         run: go test -race ./...
+      # PHASE_5.md M4: exercise the -tags=uring code path on the
+      # linux runner. Pre-5.6 kernels or seccomp-blocked io_uring
+      # cause the runtime probe to fail; in that case the
+      # uring-dependent tests skip themselves (requireProbeOrSkip),
+      # so this step never fails on policy mismatch — only on
+      # genuine code regressions.
+      - name: Build (uring)
+        run: go build -tags=uring -o dude-uring ./cmd/dude
+      - name: Vet (uring)
+        run: go vet -tags=uring ./...
+      - name: Test (uring)
+        run: go test -tags=uring ./...
+      - name: Race (uring)
+        run: go test -tags=uring -race ./...
       - name: LICENSE byte-check
         run: |
           expected=$(cat LICENSE.sha256)
