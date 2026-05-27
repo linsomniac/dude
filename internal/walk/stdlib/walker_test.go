@@ -983,6 +983,85 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
+// fakeMatcher is a per-test exclude matcher for testing the
+// Lstat → --exclude ordering invariant from PHASE_2.md § 4.2.4.
+type fakeMatcher struct {
+	excludeBasenames map[string]bool
+	calls            []string // ordered list of basenames Match saw
+}
+
+func (m *fakeMatcher) Match(relPath, basename string) bool {
+	m.calls = append(m.calls, basename)
+	return m.excludeBasenames[basename]
+}
+
+// TestWalkerExcludeOrderingAfterLstat: a per-entry Lstat error must be
+// classified into ErrCounts BEFORE --exclude has a chance to filter the
+// entry (otherwise excluded entries would suppress their own metadata
+// errors). Mix one entry with lstatErr=EACCES and one normal-but-excluded
+// entry; assert PermDenied=1 (from Lstat failure) AND the matcher never
+// saw the EACCES'd entry (Lstat returned early before invoking Match).
+func TestWalkerExcludeOrderingAfterLstat(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	parent := "/parent"
+	f := &fakeFS{
+		dirContents: map[string][]fakeEntry{
+			parent: {
+				{name: "perm", mode: 0o644}, // lstat returns EACCES
+				{name: "keep", mode: 0o644}, // normal
+				{name: "drop", mode: 0o644}, // normal but matcher excludes
+			},
+		},
+		lstatFor: map[string]fs.FileInfo{
+			"/parent/keep": makeFakeFile("keep", 100, 1, 1, 1001),
+			"/parent/drop": makeFakeFile("drop", 100, 1, 1, 1002),
+		},
+		lstatErr: map[string]error{
+			"/parent/perm": syscall.EACCES,
+		},
+	}
+	matcher := &fakeMatcher{excludeBasenames: map[string]bool{"drop": true}}
+	w := newWalkerWithSource(f)
+	// Set a no-op perm reporter so the SetPermReporter path is exercised
+	// (matches main.go wiring) without failing on unset.
+	w.SetPermReporter(func(string) {})
+	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
+	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{
+		Workers:  1,
+		Excludes: matcher,
+	}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batches) != 1 {
+		t.Fatalf("batches=%d; want 1", len(batches))
+	}
+	// PermDenied=1 from the Lstat-failed entry; the exclude check must
+	// not have hidden it.
+	if batches[0].Errs.PermDenied != 1 {
+		t.Errorf("Errs.PermDenied=%d; want 1 (Lstat error must be classified before exclude)",
+			batches[0].Errs.PermDenied)
+	}
+	// `keep` lands in the batch; `drop` excluded; `perm` errored out.
+	if len(batches[0].Entries) != 1 || batches[0].Entries[0].Name != "keep" {
+		t.Errorf("Entries=%v; want exactly [keep]", batches[0].Entries)
+	}
+	// Matcher must never have seen `perm` — Lstat failed first.
+	for _, name := range matcher.calls {
+		if name == "perm" {
+			t.Errorf("matcher saw `perm` (Lstat-failed entry); exclude must run AFTER Lstat")
+		}
+	}
+	// Matcher must have seen `keep` and `drop`.
+	saw := map[string]bool{}
+	for _, n := range matcher.calls {
+		saw[n] = true
+	}
+	if !saw["keep"] || !saw["drop"] {
+		t.Errorf("matcher.calls=%v; want both [keep drop]", matcher.calls)
+	}
+}
+
 func mergeLstats(a, b map[string]fs.FileInfo) map[string]fs.FileInfo {
 	out := make(map[string]fs.FileInfo, len(a)+len(b))
 	for k, v := range a {

@@ -477,19 +477,18 @@ func TestExcludeFiltersByBasename(t *testing.T) {
 
 func TestExcludeFiltersDirectoryPath(t *testing.T) {
 	dir := t.TempDir()
-	// Create build/cache/x and src/main.go. --exclude=build/cache/*
-	// should drop the leaf in build/cache but keep src.
-	if err := os.MkdirAll(filepath.Join(dir, "build", "cache"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "build", "cache", "x"), []byte("c"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "src", "main.go"), []byte("s"), 0o644); err != nil {
-		t.Fatal(err)
+	// Create build/cache/x, build/keep, and src/main.go.
+	// --exclude=build/cache/* should drop ONLY the leaf in build/cache;
+	// build/keep and src/main.go must survive. Totals.Files is the
+	// definitive check because depth=1 JSON renders only direct children.
+	for _, p := range []string{"build/cache/x", "build/keep", "src/main.go"} {
+		full := filepath.Join(dir, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	resetFlags()
 	var stdout, stderr bytes.Buffer
@@ -502,6 +501,60 @@ func TestExcludeFiltersDirectoryPath(t *testing.T) {
 	}
 	if !strings.Contains(out, "src") {
 		t.Errorf("--exclude=build/cache/* shouldn't drop src:\n%s", out)
+	}
+	// Assert totals.files = 2 (build/keep + src/main.go) — proves
+	// build/cache/x was excluded via root-relative path matching and
+	// nothing else was dropped.
+	var doc struct {
+		Totals struct {
+			Files int64 `json:"files"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Totals.Files != 2 {
+		t.Errorf("Totals.Files=%d; want 2 (build/keep + src/main.go survive; build/cache/x excluded)\nout:\n%s",
+			doc.Totals.Files, out)
+	}
+}
+
+// TestExcludeNeverDropsRootOperand: --exclude doesn't apply to the
+// operand itself; matches `du --exclude` semantics. The walker only
+// invokes the matcher on descendants discovered during readdir, and
+// non-dir roots go through the RootEntry path which bypasses the
+// matcher entirely (PHASE_2.md § 1 / § 4.10).
+func TestExcludeNeverDropsRootOperand(t *testing.T) {
+	dir := t.TempDir()
+	// Make the root operand a file whose basename matches the pattern.
+	rootFile := filepath.Join(dir, "match.tmp")
+	if err := os.WriteFile(rootFile, []byte("inside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--json", "--bytes", "--apparent-size", "--exclude=*.tmp", rootFile}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	var doc struct {
+		Sections []struct {
+			Kind  string `json:"kind"`
+			Bytes int64  `json:"bytes"`
+		} `json:"sections"`
+		Totals struct {
+			Files int64 `json:"files"`
+			Bytes int64 `json:"bytes"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Sections) != 1 || doc.Sections[0].Kind != "file" {
+		t.Errorf("root file operand missing or wrong kind; got sections=%v", doc.Sections)
+	}
+	if doc.Totals.Files != 1 || doc.Totals.Bytes != int64(len("inside")) {
+		t.Errorf("root operand was excluded; Totals.Files=%d Bytes=%d want 1, %d",
+			doc.Totals.Files, doc.Totals.Bytes, len("inside"))
 	}
 }
 
