@@ -2,6 +2,145 @@
 
 ## [Unreleased]
 
+### Phase 5 — io_uring batched statx (available; decision gate at operator review)
+
+#### Performance
+
+- `internal/walk/uring`: Linux-only walker (`//go:build linux && uring`)
+  built on `io_uring` with batched `IORING_OP_STATX` SQE submission
+  (256-entry batches per directory). Per-directory: getdents stays
+  synchronous; the per-entry statx (Phase 4's hot path) is replaced
+  by `submit one batch of N SQEs + reap N CQEs in one io_uring_enter
+  syscall round-trip`. Per-CQE classification (kind / -x / -L follow /
+  cycle / accumulate) uses the same shared helpers as the linux
+  walker — only the metadata-fetch path differs.
+- `internal/iouring`: ~400 LOC of minimal io_uring primitives
+  (Ring lifecycle, SubmitStatxBatch, ReapCompletions, Probe). Built
+  directly on `golang.org/x/sys/unix`'s `SYS_IO_URING_SETUP` /
+  `SYS_IO_URING_ENTER` syscall-number constants via `unix.Syscall6`;
+  the ABI structs (`IoUringParams`, `IoUringSqe`, `IoUringCqe`,
+  `IoSqringOffsets`, `IoCqringOffsets`) and `IORING_*` constants are
+  mirrored locally because `x/sys v0.45.0` does not export them.
+  No third-party dep.
+- `internal/walk/lxshared`: extracted pure-function helpers shared
+  between the Phase 4 linux walker and the new uring walker
+  (`ParseDirents`, `StatAt`, `ValidateStatxMask`, `StatxFileInfo`,
+  `ClassifyKind`, `BuildEntry`, `EntryBytes`, `DirBytes`,
+  `IsPermDenied`, `IsNotFound`, `IsCycle`, `OpenDirEINTR`). The linux
+  walker's behavior is byte-identical before and after the
+  extraction (verified by the Phase 4 cross-walker matrix).
+- `ParseDirents` API redesign (M1): returns `(records,
+  bytesConsumed, err)` so the uring walker can resume parsing across
+  multiple 256-entry batches within one getdents buffer. Yield-false
+  returns nil error instead of `io.EOF`. Callback semantics now an
+  explicit accept/reject predicate (return true = parser advances
+  past this record; return false = parser stops AT this record for
+  redelivery).
+
+#### CLI surface
+
+- `--io-uring` boolean flag and `--walker=uring` extension. Opt-in
+  only; `--walker=auto` still picks `linux` on linux.
+  - Build-time absence: without `-tags=uring`, the flag is still
+    registered (so `--help` lists it), but selecting it exits 1
+    with `--walker=uring (and --io-uring) require the uring backend;
+    rebuild with -tags=uring`.
+  - Runtime probe (kernel io_uring + `IORING_OP_STATX` availability):
+    silent fallback to the linux walker on probe-fail per SPEC § 13
+    Phase 5 "runtime detection with silent fallback." Emits one
+    `verbose` log line per `WalkRoot` so the operator can see the
+    fallback once.
+  - Combination matrix: `--io-uring` normalizes `--walker={auto,
+    linux, uring} → uring`; `--walker=stdlib --io-uring` exits 1
+    with `--io-uring requires the linux/uring walker, not
+    --walker=stdlib`.
+
+#### Correctness invariants (locked by tests)
+
+- **Buffer lifetime**: per-worker `pathBufs` / `statxOut` / `reqBuf`
+  / `dbuf` arenas are heap-allocated via `make()`. Goroutine stack
+  growth during `io_uring_enter` would otherwise invalidate kernel
+  pointers; heap addresses are stable under Go's non-moving GC.
+  `SubmitStatxBatch` is blocking (`IORING_ENTER_GETEVENTS` +
+  `min_complete = len(reqs)`), so the kernel holds no async
+  pointer references after the syscall returns. `runtime.KeepAlive`
+  anchors the request slice for GC visibility.
+- **EINTR retry inside SubmitStatxBatch**: retries with `to_submit
+  = 0` (SQEs already published); never returns to userspace until
+  all CQEs are visible.
+- **CQ-empty precondition**: `SubmitStatxBatch` asserts the CQ is
+  drained at entry (else stale CQEs would satisfy the new
+  `min_complete` wait early); callers MUST `ReapCompletions`
+  between every batch.
+- **Per-CQE statx mask validation**: every successful CQE runs
+  through `lxshared.ValidateStatxMask` before classification; a
+  kernel that succeeds (`Res == 0`) while clearing required mask
+  bits is routed through `classifyMetadataErr` (Other++) instead
+  of silently using zero-valued accounting.
+- **Per-CQE protocol validation**: `cqe.UserData < uint64(filled)`
+  is checked before indexing into the per-batch arrays; mismatch
+  between `min_complete` and reaped count is treated as ring
+  corruption and root-fatal.
+- **Probe verifies the opcode**, not just the base interface:
+  `Probe()` submits one real `IORING_OP_STATX` SQE against
+  `AT_FDCWD + "/"` and inspects `CQE.Res`. Pre-5.6 kernels with
+  `io_uring_setup` but no `IORING_OP_STATX` opcode silently fall
+  back instead of producing zero-byte accounting under what looks
+  like a successful walk.
+- **Cancellation**: checked BETWEEN batches, not mid-batch.
+  Abandoning a batch in flight would race the kernel's writes
+  against ring teardown. Matches Phase 4's "syscall-in-flight
+  cannot be ctx-cancelled" carve-out.
+- **`-L` target follow**: synchronous via `lxshared.StatAt`
+  (symlinks typically < 5% of entries; batching the follow path
+  would double the SQE-prep surface for marginal benefit).
+
+#### Conformance
+
+- N-walker cross-walker conformance: every fixture × every Phase 3
+  13-combo produces byte-identical stable-subset JSON under stdlib,
+  linux, AND uring (when -tags=uring is in play). The matrix grew
+  from Phase 4's 16 × 13 × 1 (stdlib↔linux) to N-walker pairwise.
+  Traversal-flags matrix (9 combos × 16 fixtures) also parametrized
+  over all walkers.
+- Cancellation under `uring` walker is goleak-clean and produces
+  the same exit-2 + `(interrupted)` footer as the linux walker.
+- Phase 4 cross-walker matrix is unchanged on no-tag builds; the
+  uring extension is additive.
+
+#### Build / test infrastructure
+
+- `Makefile` gains `build-uring`, `test-uring`, `race-uring`,
+  `vet-uring` targets parameterized by `URINGTAGS` (default
+  "uring"). Bare targets remain tag-free.
+- `.github/workflows/ci.yml`: linux runner now runs Build / Vet /
+  Test / Race steps for the `-tags=uring` code path in addition to
+  the no-tag baseline. Runtime probe-fail (pre-5.6 kernels,
+  seccomp-blocked io_uring) is handled by `requireProbeOrSkip`, so
+  CI never fails on policy mismatch — only on genuine regressions.
+- `bench/walker_bench_uring_test.go`: opt-in benchmark
+  (`-tags=benchwalk,uring`) for the M6 decision-gate evaluation.
+  Probes for io_uring availability at entry; `b.Fatalf` on
+  probe-fail rather than silently producing linux-fallback numbers.
+
+#### Tracked performance goal (SPEC § 12)
+
+The Phase 5 decision gate at M6 compares `dude --walker=uring`
+against `dude --walker=linux` on the SPEC § 12 reference dataset
+(~1M files / ~50k dirs / ~50 GiB) on a dedicated bench host.
+Operator-run; numbers go into `bench/BENCHMARKS.md`.
+
+- **Outcome A (ship; uring recommended for fanout-heavy trees):**
+  `linux_wall / uring_wall ≥ 1.4` on warm cache.
+- **Outcome B (kept but not recommended):** ratio < 1.4. The walker
+  stays in-tree and behind `--io-uring`; CHANGELOG documents the
+  outcome. The cross-walker conformance + correctness invariants
+  above still hold regardless of which outcome lands.
+
+The decision-gate outcome is set by the operator after running the
+bench on the reference host; this CHANGELOG entry is the framework,
+not the verdict.
+
 ### Phase 4 — Linux fast path (released)
 
 #### Performance
