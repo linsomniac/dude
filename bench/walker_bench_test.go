@@ -71,39 +71,63 @@ func benchTree(b *testing.B) string {
 		b.Fatalf("MkdirAll: %v", err)
 	}
 
-	// Fanout: distribute nf files across nd dirs evenly. Dirs are
-	// nested 2 levels deep (so we exercise both depth-1 and depth-2
-	// scheduling).
+	// Create EXACTLY nd directories nested 2 levels deep, then write
+	// EXACTLY nf files round-robin across them. The previous draft
+	// (filesPerDir := nf / nd; files only in level-2 dirs) under-
+	// counted by the integer-division remainder and missed level-1
+	// dirs entirely; codex M5 finding 3.
 	if nd < 1 {
 		nd = 1
 	}
-	filesPerDir := nf / nd
-	dirsPerLevel := nd / 10
-	if dirsPerLevel < 1 {
-		dirsPerLevel = 1
+	// Distribute level-1 dirs as ~ceil(sqrt(nd)) to keep both levels
+	// non-trivial. dirsPerLevel * dirsPerLevel >= nd (approximately).
+	dirsPerLevel := 1
+	for dirsPerLevel*dirsPerLevel < nd {
+		dirsPerLevel++
 	}
-	content := make([]byte, avg)
+	allDirs := make([]string, 0, nd)
 	dirIdx := 0
-	for i := 0; i < dirsPerLevel && dirIdx < nd; i++ {
+outer:
+	for i := 0; i < dirsPerLevel; i++ {
 		level1 := filepath.Join(root, fmt.Sprintf("d%d", i))
 		if err := os.Mkdir(level1, 0o755); err != nil {
 			b.Fatalf("Mkdir: %v", err)
 		}
+		allDirs = append(allDirs, level1)
 		dirIdx++
-		for j := 0; j < dirsPerLevel && dirIdx < nd; j++ {
+		if dirIdx >= nd {
+			break outer
+		}
+		for j := 0; j < dirsPerLevel; j++ {
 			level2 := filepath.Join(level1, fmt.Sprintf("d%d", j))
 			if err := os.Mkdir(level2, 0o755); err != nil {
 				b.Fatalf("Mkdir: %v", err)
 			}
+			allDirs = append(allDirs, level2)
 			dirIdx++
-			for k := 0; k < filesPerDir; k++ {
-				p := filepath.Join(level2, fmt.Sprintf("f%d", k))
-				if err := os.WriteFile(p, content, 0o644); err != nil {
-					b.Fatalf("WriteFile: %v", err)
-				}
+			if dirIdx >= nd {
+				break outer
 			}
 		}
 	}
+
+	// Round-robin nf files across all generated dirs (both level-1
+	// and level-2).
+	content := make([]byte, avg)
+	for i := 0; i < nf; i++ {
+		host := allDirs[i%len(allDirs)]
+		p := filepath.Join(host, fmt.Sprintf("f%d", i))
+		if err := os.WriteFile(p, content, 0o644); err != nil {
+			b.Fatalf("WriteFile: %v", err)
+		}
+	}
+
+	// Record `want` so subsequent benchmark runs with identical env
+	// vars find the cache and reuse the tree. The actual dir count
+	// can differ from `want` by up to dirsPerLevel-1 due to sqrt
+	// rounding — log it to the bench output so the operator can see
+	// what was generated.
+	b.Logf("benchTree generated %d dirs (requested %d) and %d files at %s", len(allDirs), nd, nf, root)
 	if err := os.WriteFile(marker, []byte(want), 0o644); err != nil {
 		b.Fatalf("WriteFile marker: %v", err)
 	}

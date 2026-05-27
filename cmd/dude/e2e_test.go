@@ -675,6 +675,9 @@ func TestE2E_SymlinkToDirTrailingSlash(t *testing.T) {
 // (map iteration leaking into output order, race in attribution,
 // flaky tie-breaks under apparent mode) would surface here.
 func TestE2E_TenXRerunBitIdentity(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 10× rerun matrix (16 fixtures × 13 combos × 10 reruns per walker) in -short mode")
+	}
 	// Flag combos that affect stable-subset output. (--top truncates
 	// rows; we test the un-truncated path here. --verbose only changes
 	// stderr.)
@@ -703,38 +706,61 @@ func TestE2E_TenXRerunBitIdentity(t *testing.T) {
 		// field but is fully deterministic across reruns.
 		{"--histo=all"},
 	}
-	for _, f := range allFixtures() {
-		f := f
-		t.Run(f.name, func(t *testing.T) {
-			built := f.spec().Build(t)
-			operands := f.operands(built.Root)
-			for _, fc := range flagCombos {
-				fc := fc
-				t.Run(strings.Join(fc, ","), func(t *testing.T) {
-					args := append([]string{"--json"}, fc...)
-					args = append(args, operands...)
-					var stripped [10][]byte
-					for i := 0; i < 10; i++ {
-						ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-						stdout, stderr, code := runDudeBinary(ctx, t, args...)
-						cancel()
-						if code != 0 {
-							t.Fatalf("run %d: exit %d stderr=%s", i, code, stderr)
-						}
-						s, err := render.StripVolatile([]byte(stdout))
-						if err != nil {
-							t.Fatalf("run %d: StripVolatile: %v", i, err)
-						}
-						stripped[i] = s
-						// Sleep so started_at differs in the raw JSON.
-						time.Sleep(1 * time.Millisecond)
-					}
-					for i := 1; i < 10; i++ {
-						if !bytes.Equal(stripped[0], stripped[i]) {
-							t.Errorf("run %d differs from run 0\n--- run 0 ---\n%s\n--- run %d ---\n%s",
-								i, stripped[0], i, stripped[i])
-							return
-						}
+	// PHASE_4.md § 4.9 / § 6 DoD: both walkers must be deterministic
+	// across 10× reruns of the full matrix. On linux the default
+	// walker is "linux"; we add an explicit --walker=stdlib pass so
+	// stdlib's determinism is also tested. On non-linux the second
+	// pass is a no-op (the inner loop is the same default walker
+	// either way) — `walkers` collapses to [""] in that case.
+	walkers := []string{""}
+	if runtime.GOOS == "linux" {
+		walkers = []string{"--walker=linux", "--walker=stdlib"}
+	}
+	for _, walkerFlag := range walkers {
+		walkerFlag := walkerFlag
+		walkerName := walkerFlag
+		if walkerName == "" {
+			walkerName = "default"
+		}
+		t.Run(walkerName, func(t *testing.T) {
+			for _, f := range allFixtures() {
+				f := f
+				t.Run(f.name, func(t *testing.T) {
+					built := f.spec().Build(t)
+					operands := f.operands(built.Root)
+					for _, fc := range flagCombos {
+						fc := fc
+						t.Run(strings.Join(fc, ","), func(t *testing.T) {
+							args := []string{"--json"}
+							if walkerFlag != "" {
+								args = append(args, walkerFlag)
+							}
+							args = append(args, fc...)
+							args = append(args, operands...)
+							var stripped [10][]byte
+							for i := 0; i < 10; i++ {
+								ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+								stdout, stderr, code := runDudeBinary(ctx, t, args...)
+								cancel()
+								if code != 0 {
+									t.Fatalf("run %d: exit %d stderr=%s", i, code, stderr)
+								}
+								s, err := render.StripVolatile([]byte(stdout))
+								if err != nil {
+									t.Fatalf("run %d: StripVolatile: %v", i, err)
+								}
+								stripped[i] = s
+								// Sleep so started_at differs in the raw JSON.
+								time.Sleep(1 * time.Millisecond)
+							}
+							for i := 1; i < 10; i++ {
+								if !bytes.Equal(stripped[0], stripped[i]) {
+									t.Errorf("run %d differs from run 0\n--- run 0 ---\n%s\n--- run %d ---\n%s",
+										i, stripped[0], i, stripped[i])
+									return
+								}
+							}
+						})
 					}
 				})
 			}
@@ -1059,6 +1085,9 @@ func TestE2E_WalkerConformanceMatrix(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
 	}
+	if testing.Short() {
+		t.Skip("skipping cross-walker matrix (208 subprocess pairs) in -short mode")
+	}
 	combos := [][]string{
 		{},
 		{"--bytes"},
@@ -1121,6 +1150,9 @@ func TestE2E_WalkerConformanceMatrix(t *testing.T) {
 func TestE2E_WalkerConformanceTraversalFlags(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("cross-walker conformance requires linux walker; current GOOS=" + runtime.GOOS)
+	}
+	if testing.Short() {
+		t.Skip("skipping cross-walker traversal-flags matrix (80 subprocess pairs) in -short mode")
 	}
 	combos := []struct {
 		name  string

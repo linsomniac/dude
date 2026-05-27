@@ -725,5 +725,160 @@ func TestWalker_FifoSpecial(t *testing.T) {
 	}
 }
 
+// TestWalker_OneFS_CrossDeviceDir uses the statAtFn seam to simulate a
+// directory whose resolved dev != rootDev. Confirms the -x check at
+// processDirent's KindDir branch drops the cross-device dir without
+// pushing a DirJob (no error counter bump per SPEC § 3.6).
+func TestWalker_OneFS_CrossDeviceDir(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "same-fs"), 0o755); err != nil {
+		t.Fatalf("Mkdir same-fs: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "cross-fs"), 0o755); err != nil {
+		t.Fatalf("Mkdir cross-fs: %v", err)
+	}
+
+	// Seam: rewrite the dev field of statx output for "cross-fs" to a
+	// synthetic device ID different from rootDev. All other entries
+	// stat normally.
+	origStatAt := statAtFn
+	t.Cleanup(func() { statAtFn = origStatAt })
+	const syntheticDevMajor = 9999
+	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+		if err := origStatAt(dirfd, name, follow, out); err != nil {
+			return err
+		}
+		if name == "cross-fs" {
+			out.Dev_major = syntheticDevMajor
+			out.Dev_minor = 0
+		}
+		return nil
+	}
+
+	rs := rootSpecForDir(t, dir)
+	batches, err := runWalker(t, model.WalkOptions{Workers: 1, OneFS: true}, rs)
+	if err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+
+	// Expect a batch for same-fs (it should be walked) but NOT for
+	// cross-fs (the -x check drops it pre-push).
+	if findFinalBatch(batches, filepath.Join(dir, "same-fs")) == nil {
+		t.Errorf("no batch for same-fs (should have been walked)")
+	}
+	if findFinalBatch(batches, filepath.Join(dir, "cross-fs")) != nil {
+		t.Errorf("found batch for cross-fs (should have been -x-skipped)")
+	}
+	// Parent batch should have NO error counters bumped (-x is a
+	// silent skip).
+	parent := findFinalBatch(batches, dir)
+	if parent == nil {
+		t.Fatalf("no parent batch")
+	}
+	if parent.Errs.Other != 0 || parent.Errs.PermDenied != 0 || parent.Errs.NotFound != 0 {
+		t.Errorf("parent Errs = %+v; want all zero (-x is silent skip)", parent.Errs)
+	}
+	// SubdirCount on the parent should reflect ONLY same-fs (1), not
+	// cross-fs (which was dropped before being added to pending).
+	if parent.SubdirCount != 1 {
+		t.Errorf("parent SubdirCount = %d; want 1 (cross-fs should not have been pushed)", parent.SubdirCount)
+	}
+}
+
+// TestWalker_OneFS_NonDirCrossDeviceRetained: SPEC § 3.6 says
+// non-directory entries on a different device are STILL accounted.
+// Verifies the -x check only fires for KindDir, not for files /
+// symlinks / specials.
+func TestWalker_OneFS_NonDirCrossDeviceRetained(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file-bind"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Seam: pretend "file-bind" lives on a different device.
+	origStatAt := statAtFn
+	t.Cleanup(func() { statAtFn = origStatAt })
+	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+		if err := origStatAt(dirfd, name, follow, out); err != nil {
+			return err
+		}
+		if name == "file-bind" {
+			out.Dev_major = 9999
+			out.Dev_minor = 0
+		}
+		return nil
+	}
+
+	rs := rootSpecForDir(t, dir)
+	batches, err := runWalker(t, model.WalkOptions{Workers: 1, OneFS: true}, rs)
+	if err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	parent := findFinalBatch(batches, dir)
+	if parent == nil {
+		t.Fatalf("no parent batch")
+	}
+	if len(parent.Entries) != 1 || parent.Entries[0].Name != "file-bind" {
+		t.Errorf("entries = %+v; want one file-bind retained (SPEC § 3.6: non-dirs cross-fs are accounted)", parent.Entries)
+	}
+}
+
+// TestWalker_L_OneFSRecheckOnResolvedTarget: under -L, a symlink to a
+// directory whose target lives on a different device must be dropped
+// by the post-resolution -x check (PHASE_2.md § 4.2.3 step 6.2). The
+// pre-resolution check sees the symlink's own dev (== rootDev), so
+// without the post-check the cross-device dir would slip through.
+func TestWalker_L_OneFSRecheckOnResolvedTarget(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	targetDir := filepath.Join(dir, "target")
+	if err := os.Mkdir(targetDir, 0o755); err != nil {
+		t.Fatalf("Mkdir target: %v", err)
+	}
+	link := filepath.Join(dir, "link-to-target")
+	if err := os.Symlink("target", link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	// Seam: rewrite ONLY the follow-statx result for "link-to-target"
+	// to make the target appear cross-device. The no-follow stat
+	// (which sees the symlink's own dev) returns unmodified.
+	origStatAt := statAtFn
+	t.Cleanup(func() { statAtFn = origStatAt })
+	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+		if err := origStatAt(dirfd, name, follow, out); err != nil {
+			return err
+		}
+		if name == "link-to-target" && follow {
+			out.Dev_major = 9999
+			out.Dev_minor = 0
+		}
+		return nil
+	}
+
+	rs := rootSpecForDir(t, dir)
+	batches, err := runWalker(t, model.WalkOptions{Workers: 1, FollowSymlinks: true, OneFS: true}, rs)
+	if err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	// The resolved-target dir should NOT have been pushed (the post-
+	// resolution -x check dropped it). targetDir IS walked because it
+	// is a direct child of the root, separate from the symlink.
+	parent := findFinalBatch(batches, dir)
+	if parent == nil {
+		t.Fatalf("no parent batch")
+	}
+	if parent.Errs.Other != 0 || parent.Errs.PermDenied != 0 || parent.Errs.NotFound != 0 {
+		t.Errorf("parent Errs = %+v; want all zero (-x is silent skip)", parent.Errs)
+	}
+	// SubdirCount should be 1 (just the real target dir; the symlink
+	// was -x-skipped after resolution).
+	if parent.SubdirCount != 1 {
+		t.Errorf("parent SubdirCount = %d; want 1 (symlink to cross-fs dir dropped, real target dir kept)", parent.SubdirCount)
+	}
+}
+
 // dummy reference: silence linter on errors package if unused
 var _ = errors.Is
