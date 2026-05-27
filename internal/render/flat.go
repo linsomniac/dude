@@ -3,6 +3,7 @@ package render
 import (
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/jafo/dude/internal/model"
@@ -42,6 +43,9 @@ type FlatOpts struct {
 // startedAt is captured by the CLI just before the first walk so the
 // reducer can stay timing-agnostic (PHASE_1.md § 4.8).
 func Flat(w io.Writer, result *reduce.Result, opts FlatOpts, startedAt time.Time) error {
+	if _, err := fmt.Fprintln(w, "SIZE  PATH"); err != nil {
+		return err
+	}
 	multi := len(result.Roots) > 1
 	for i, info := range result.Roots {
 		if err := renderSection(w, result, info, opts, multi); err != nil {
@@ -53,7 +57,8 @@ func Flat(w io.Writer, result *reduce.Result, opts FlatOpts, startedAt time.Time
 			}
 		}
 	}
-	if _, err := fmt.Fprintln(w); err != nil {
+	// Divider line before footer (SPEC § 9.1).
+	if _, err := fmt.Fprintln(w, strings.Repeat("─", 60)); err != nil {
 		return err
 	}
 	if err := renderFooter(w, result, opts, startedAt); err != nil {
@@ -67,7 +72,7 @@ func renderSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo, op
 	case model.KindDir:
 		return renderDirSection(w, result, info, opts, multi)
 	default:
-		return renderLeafRootSection(w, info, opts, multi)
+		return renderLeafRootSection(w, result, info, opts, multi)
 	}
 }
 
@@ -96,7 +101,7 @@ func renderDirSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo,
 	return nil
 }
 
-func renderLeafRootSection(w io.Writer, info *reduce.RootInfo, opts FlatOpts, multi bool) error {
+func renderLeafRootSection(w io.Writer, result *reduce.Result, info *reduce.RootInfo, opts FlatOpts, multi bool) error {
 	_ = multi
 	// Non-directory root: render either the single leaf (normal case) or
 	// a "(not walked — interrupted)" placeholder row.
@@ -108,8 +113,16 @@ func renderLeafRootSection(w io.Writer, info *reduce.RootInfo, opts FlatOpts, mu
 	}
 	leaf := info.Node.Leaves[0]
 	size := formatBytes(leaf.Bytes, opts)
-	_, err := fmt.Fprintf(w, "%s  %s\n", size, leaf.FullPath)
-	return err
+	if _, err := fmt.Fprintf(w, "%s  %s\n", size, leaf.FullPath); err != nil {
+		return err
+	}
+	if info.AttributedTo >= 0 && info.AttributedTo < len(result.Roots) {
+		winner := result.Roots[info.AttributedTo].Operand
+		if _, err := fmt.Fprintf(w, "  (root inode attributed to operand: %s)\n", winner); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func renderRow(w io.Writer, r Row, opts FlatOpts) error {

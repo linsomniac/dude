@@ -171,6 +171,57 @@ func TestFlatTopNTruncates(t *testing.T) {
 	}
 }
 
+// TestFlatNonDirRootAttributedTo verifies the SPEC § 9.1 / PHASE_1.md § 4.7
+// rule that any operand whose root inode was attributed elsewhere prints
+// the "(root inode attributed to operand: ...)" disclaimer — including
+// non-directory (file/symlink/special) root operands, which renderSection
+// routes through renderLeafRootSection.
+func TestFlatNonDirRootAttributedTo(t *testing.T) {
+	// dude . SPEC.md — root 1 (file) loses the tiebreak to root 0 (dir).
+	roots := []reduce.RootDescriptor{
+		{Operand: ".", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+		{Operand: "SPEC.md", Spec: model.RootSpec{Path: "/r/SPEC.md", Idx: 1, Dev: 1, Ino: 200,
+			Kind: model.KindFile, Blocks: 53000, Size: 53000}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false, Entries: []model.Entry{
+			{Name: "SPEC.md", Kind: model.KindFile, Dev: 1, Ino: 200, Bytes: 53000},
+		}},
+		model.RootEntry{Spec: roots[1].Spec},
+	}
+	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	var buf bytes.Buffer
+	if err := Flat(&buf, result, FlatOpts{BytesMode: true, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "(root inode attributed to operand: .)") {
+		t.Errorf("non-dir root attribution disclaimer missing; got:\n%s", buf.String())
+	}
+}
+
+func TestFlatHeaderAndDivider(t *testing.T) {
+	roots := []reduce.RootDescriptor{
+		{Operand: "/r", Spec: model.RootSpec{Path: "/r", Idx: 0, Dev: 1, Ino: 100, Kind: model.KindDir}},
+	}
+	batches := []model.ReducerInput{
+		model.DirBatch{DirPath: "/r", DirDev: 1, DirIno: 100, RootIdx: 0, Depth: 0, Continued: false},
+	}
+	result := runReducer(t, reduce.ReducerOptions{RenderDepth: 1}, roots, batches)
+	var buf bytes.Buffer
+	if err := Flat(&buf, result, FlatOpts{BytesMode: true, Sort: SortOpts{Key: KeySize}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	lines := strings.Split(out, "\n")
+	if lines[0] != "SIZE  PATH" {
+		t.Errorf("first line = %q; want \"SIZE  PATH\"", lines[0])
+	}
+	// Divider line consisting of "─" characters somewhere before the footer.
+	if !strings.Contains(out, strings.Repeat("─", 60)) {
+		t.Errorf("missing divider line; got:\n%s", out)
+	}
+}
+
 func TestFlatNonDirRoot(t *testing.T) {
 	roots := []reduce.RootDescriptor{
 		{Operand: "f.txt", Spec: model.RootSpec{
