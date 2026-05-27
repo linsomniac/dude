@@ -59,6 +59,10 @@ const requiredStatxFields = unix.STATX_TYPE | unix.STATX_MODE | unix.STATX_INO |
 // EPERM / ENOENT / etc. via classifyMetadataErr. Additionally returns
 // errStatxIncomplete when the kernel cleared any of the bits we depend
 // on (see requiredStatxFields).
+//
+// Test seam: processDirent calls statAtFn (defaults to statAt). Tests
+// can override to simulate ENOENT races, EACCES targets, or unusual
+// kernels.
 func statAt(dirfd int, name string, follow bool, out *unix.Statx_t) error {
 	flags := statxFlagsNoFollow
 	if follow {
@@ -89,6 +93,12 @@ func validateStatxMask(out *unix.Statx_t) error {
 	}
 	return nil
 }
+
+// statAtFn is the function the walker actually calls. Production uses
+// statAt; tests can override (see walker_edge_test.go's ENOENT-race
+// injection). Package-private — production code outside this package
+// cannot reach it.
+var statAtFn = statAt
 
 // statxFileInfo wraps a unix.Statx_t in a minimal fs.FileInfo so we can
 // pass it into classifyKind / entryBytes without duplicating the kind /

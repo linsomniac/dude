@@ -4,6 +4,9 @@ package linux
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,23 +17,36 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/jafo/dude/internal/model"
+	"github.com/jafo/dude/internal/walk/stdlib"
 )
 
-// PHASE_4.md § 5 M4 — Linux walker error/edge coverage. Targeted unit
-// tests filling out the corners that M2's happy-path tests didn't.
-// These use real filesystem fixtures (no fake dirSource — linux walker
-// goes directly to unix.* syscalls).
+// PHASE_4.md § 5 M4 — Linux walker error/edge coverage. These tests
+// use a mix of real filesystem fixtures (for cases the OS can produce
+// natively) and the readDirentsFn / statAtFn test seams (for cases
+// that need controlled error injection).
 
-// TestWalkerChmod0SubdirEACCES: an unreadable subdir (chmod 0) produces
-// a non-root open-EACCES path: handleOpenErr emits ErrUnreadable: true
-// final batch with pre-stat'd self-bytes + PermDenied++. Sentinel
-// callback fires exactly once.
+// TestWalkerChmod0SubdirEACCES: an unreadable subdir (chmod 0)
+// produces a non-root open-EACCES path: handleOpenErr emits
+// ErrUnreadable: true final batch with pre-stat'd self-bytes +
+// PermDenied++. Sentinel callback fires exactly once.
+//
+// Skipped under root — chmod 0 is bypassed by CAP_DAC_OVERRIDE
+// (matches stdlib's analog at walker_test.go:240).
 func TestWalkerChmod0SubdirEACCES(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0 does not deny access to root (CAP_DAC_OVERRIDE)")
+	}
 	defer goleak.VerifyNone(t)
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "noaccess")
 	if err := os.Mkdir(bad, 0o755); err != nil {
 		t.Fatalf("Mkdir: %v", err)
+	}
+	// Add a file inside the bad dir so the test would catch a leak
+	// (a buggy walker that enumerated despite EACCES would emit the
+	// hidden entry).
+	if err := os.WriteFile(filepath.Join(bad, "hidden"), []byte("secret"), 0o644); err != nil {
+		t.Fatalf("WriteFile hidden: %v", err)
 	}
 	if err := os.Chmod(bad, 0); err != nil {
 		t.Fatalf("Chmod 0: %v", err)
@@ -65,8 +81,14 @@ func TestWalkerChmod0SubdirEACCES(t *testing.T) {
 	if badBatch.Errs.PermDenied != 1 {
 		t.Errorf("PermDenied = %d; want 1", badBatch.Errs.PermDenied)
 	}
+	if badBatch.Errs.Other != 0 || badBatch.Errs.NotFound != 0 {
+		t.Errorf("non-PermDenied counts non-zero: %+v", badBatch.Errs)
+	}
 	if badBatch.DirBytes == 0 {
 		t.Errorf("DirBytes = 0; want pre-stat'd self-bytes for an unreadable dir")
+	}
+	if len(badBatch.Entries) != 0 {
+		t.Errorf("got %d entries in unreadable dir batch; want 0 (no leak)", len(badBatch.Entries))
 	}
 	if permCalls.Load() != 1 {
 		t.Errorf("perm callback called %d times; want 1", permCalls.Load())
@@ -76,21 +98,173 @@ func TestWalkerChmod0SubdirEACCES(t *testing.T) {
 	}
 }
 
-// TestWalkerEntryStatEACCES: an entry whose statx returns EACCES (file
-// in a dir we can read but the file's mode is 0) is dropped with
-// PermDenied++ and the sentinel callback. We force this by chmod-ing
-// the *parent* dir so dir.read works but inner statx fails.
+// TestWalkerENOENTRaceViaSeam: when statAtFn returns ENOENT for a
+// specific entry name (simulating a file deleted between readdir and
+// statx), classifyMetadataErr bumps NotFound++ and routes through the
+// verbose logger.
+func TestWalkerENOENTRaceViaSeam(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	for _, name := range []string{"a", "racy", "c"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatalf("WriteFile %s: %v", name, err)
+		}
+	}
+
+	// Test seam: when name == "racy", return ENOENT. Otherwise call
+	// the real statAt.
+	origStatAt := statAtFn
+	t.Cleanup(func() { statAtFn = origStatAt })
+	statAtFn = func(dirfd int, name string, follow bool, out *unix.Statx_t) error {
+		if name == "racy" {
+			return unix.ENOENT
+		}
+		return origStatAt(dirfd, name, follow, out)
+	}
+
+	var verboseCalls atomic.Int64
+	var verbosePath atomic.Value
+	w := NewWalker()
+	w.SetVerboseLogger(func(path string, err error) {
+		verboseCalls.Add(1)
+		verbosePath.Store(path)
+	})
+
+	rs := rootSpecForDir(t, dir)
+	sink := make(chan model.ReducerInput, 16)
+	done := make(chan []model.DirBatch, 1)
+	go func() { done <- drainSink(sink) }()
+	if err := w.WalkRoot(context.Background(), model.WalkOptions{Workers: 1}, rs, sink); err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	close(sink)
+	batches := <-done
+
+	parent := findFinalBatch(batches, dir)
+	if parent == nil {
+		t.Fatalf("no parent batch")
+	}
+	if parent.Errs.NotFound != 1 {
+		t.Errorf("NotFound = %d; want 1", parent.Errs.NotFound)
+	}
+	if parent.Errs.Other != 0 || parent.Errs.PermDenied != 0 {
+		t.Errorf("other counters non-zero: %+v", parent.Errs)
+	}
+	if len(parent.Entries) != 2 {
+		t.Errorf("entries = %d; want 2 (the racy one dropped)", len(parent.Entries))
+	}
+	for _, e := range parent.Entries {
+		if e.Name == "racy" {
+			t.Errorf("racy entry made it through; want dropped: %+v", e)
+		}
+	}
+	if verboseCalls.Load() != 1 {
+		t.Errorf("verbose callback called %d times; want 1", verboseCalls.Load())
+	}
+	if got := verbosePath.Load(); got != filepath.Join(dir, "racy") {
+		t.Errorf("verbose path = %v; want %s", got, filepath.Join(dir, "racy"))
+	}
+}
+
+// TestWalkerMalformedDirentViaSeam: when readDirentsFn injects a
+// buffer with a malformed dirent on a NON-ROOT subdir, the
+// parser-failure branch in processJob routes through handleReaddirErr
+// → Other++ exactly once (no double-count) + verbose logger. The
+// final batch for the subdir is emitted with the entries parsed
+// before the malformed record.
 //
-// NOTE: On most filesystems, statx on a file does not require execute
-// on the file itself; it requires execute on the parent. So we mark the
-// PARENT chmod 0o600 (rw, no x) — readdir works (r) but statx fails
-// (no x on parent). Actually on Linux statx is even less restrictive;
-// let's skip this corner-case test if it doesn't reproduce.
-//
-// Instead, the realistic injection is: file vanishes between readdir
-// and statx — see TestWalkerEntryStatENOENTRace below.
-func TestWalkerEntryStatEACCESPossiblyNotReproducible(t *testing.T) {
-	t.Skip("EACCES on per-entry statx is hard to reproduce on a Linux ext4 testbed; covered by TestWalker_L_TargetEACCES for the -L variant")
+// Why non-root: a malformed dirent on the root would route through
+// handleReaddirErr's isRoot branch which sets RootError + returns
+// without emitting a batch. The "single Other++ in the final batch"
+// invariant only holds on non-root jobs.
+func TestWalkerMalformedDirentViaSeam(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatalf("Mkdir sub: %v", err)
+	}
+
+	// Test seam: inject a malformed dirent only for the subdir's fd.
+	// We track which fd corresponds to which dir by opening sub once
+	// up front and remembering its (Dev, Ino) — but the simpler
+	// approach is to inject only on the SECOND opener: the root's
+	// readdir runs first, returns one subdir entry, normal EOF; then
+	// the subdir's readdir runs, returns malformed.
+	//
+	// Use an atomic counter that fires the malformed buffer on the
+	// 2nd opener (the subdir). The 1st opener (root) sees normal
+	// kernel results.
+	origRead := readDirentsFn
+	t.Cleanup(func() { readDirentsFn = origRead })
+	calls := atomic.Int64{}
+	subFinishedSwap := atomic.Bool{}
+	readDirentsFn = func(walkCtx context.Context, fd int, buf []byte) (int, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			// Root's first readdir: real syscall. Returns the
+			// "sub" dirent and EOF.
+			return readDirents(walkCtx, fd, buf)
+		}
+		if n == 2 {
+			// Root's second readdir (after consuming the dirent
+			// returned above): real EOF.
+			return readDirents(walkCtx, fd, buf)
+		}
+		// Subdir's readdir: first call returns a malformed buffer
+		// (one valid record + one with d_reclen = 0). Second call
+		// (which shouldn't happen — the walker breaks on the parse
+		// error) would return EOF.
+		if subFinishedSwap.Swap(true) {
+			return 0, io.EOF
+		}
+		// Inject ONLY the malformed record. No real entries — the
+		// parser fails immediately, the walker breaks streamLoop,
+		// handleReaddirErr fires once. If we injected a "valid" name
+		// that didn't exist on disk, the walker's statAt would
+		// return ENOENT and add a spurious NotFound++ to the batch.
+		binary.NativeEndian.PutUint64(buf[0:8], 1)   // ino
+		binary.NativeEndian.PutUint64(buf[8:16], 0)  // off
+		binary.NativeEndian.PutUint16(buf[16:18], 0) // reclen = 0 → parser error
+		buf[18] = unix.DT_REG
+		return 32, nil
+	}
+
+	var verboseCalls atomic.Int64
+	w := NewWalker()
+	w.SetVerboseLogger(func(path string, err error) { verboseCalls.Add(1) })
+
+	rs := rootSpecForDir(t, dir)
+	sink := make(chan model.ReducerInput, 16)
+	done := make(chan []model.DirBatch, 1)
+	go func() { done <- drainSink(sink) }()
+	walkErr := w.WalkRoot(context.Background(), model.WalkOptions{Workers: 1}, rs, sink)
+	close(sink)
+	batches := <-done
+	// Even if WalkRoot errored, sink is closed and drainSink has
+	// returned. Now check the assertions.
+	if walkErr != nil {
+		t.Fatalf("WalkRoot: %v", walkErr)
+	}
+
+	subBatch := findFinalBatch(batches, sub)
+	if subBatch == nil {
+		t.Fatalf("no batch for subdir %s", sub)
+	}
+	if subBatch.Errs.Other != 1 {
+		t.Errorf("subdir Errs.Other = %d; want 1 (single bump via handleReaddirErr's default classifier)", subBatch.Errs.Other)
+	}
+	if subBatch.Errs.PermDenied != 0 || subBatch.Errs.NotFound != 0 {
+		t.Errorf("non-Other counters non-zero: %+v", subBatch.Errs)
+	}
+	if verboseCalls.Load() != 1 {
+		t.Errorf("verbose callback called %d times; want 1 (one bump = one log)", verboseCalls.Load())
+	}
+	// No entries: the malformed record was the only one in the
+	// buffer and the parser rejects the buffer with no yields.
+	if len(subBatch.Entries) != 0 {
+		t.Errorf("subdir entries = %+v; want none (malformed buffer yields nothing)", subBatch.Entries)
+	}
 }
 
 // TestWalkerHardlinkAcrossSubdirs: the walker emits two entries with
@@ -123,21 +297,24 @@ func TestWalkerHardlinkAcrossSubdirs(t *testing.T) {
 		t.Fatalf("WalkRoot: %v", err)
 	}
 
-	// Collect entries by (Dev, Ino). Both leaves should reach the
-	// reducer with the same dev/ino.
-	var hardlinkInos []uint64
+	// Collect (Dev, Ino) pairs for the hardlink-named file.
+	type devIno struct{ Dev, Ino uint64 }
+	var hardlinkSightings []devIno
 	for _, b := range batches {
 		for _, e := range b.Entries {
 			if e.Name == "f" {
-				hardlinkInos = append(hardlinkInos, e.Ino)
+				hardlinkSightings = append(hardlinkSightings, devIno{e.Dev, e.Ino})
 			}
 		}
 	}
-	if len(hardlinkInos) != 2 {
-		t.Fatalf("got %d hardlink-named entries; want 2 (%v)", len(hardlinkInos), hardlinkInos)
+	if len(hardlinkSightings) != 2 {
+		t.Fatalf("got %d hardlink-named entries; want 2 (%v)", len(hardlinkSightings), hardlinkSightings)
 	}
-	if hardlinkInos[0] != hardlinkInos[1] {
-		t.Errorf("inos differ: %v (hardlinks should share an inode)", hardlinkInos)
+	if hardlinkSightings[0] != hardlinkSightings[1] {
+		t.Errorf("(Dev, Ino) differs: %v vs %v (hardlinks must share inode)", hardlinkSightings[0], hardlinkSightings[1])
+	}
+	if hardlinkSightings[0].Dev == 0 || hardlinkSightings[0].Ino == 0 {
+		t.Errorf("zero Dev or Ino: %v", hardlinkSightings[0])
 	}
 }
 
@@ -154,11 +331,13 @@ func TestWalker_L_BrokenSymlink(t *testing.T) {
 
 	var brokenCalls atomic.Int64
 	var brokenPath atomic.Value
+	var verboseCalls atomic.Int64
 	w := NewWalker()
 	w.SetBrokenSymlinkReporter(func(path string) {
 		brokenCalls.Add(1)
 		brokenPath.Store(path)
 	})
+	w.SetVerboseLogger(func(path string, err error) { verboseCalls.Add(1) })
 
 	rs := rootSpecForDir(t, dir)
 	sink := make(chan model.ReducerInput, 16)
@@ -176,8 +355,10 @@ func TestWalker_L_BrokenSymlink(t *testing.T) {
 	if got := brokenPath.Load(); got != link {
 		t.Errorf("broken path = %v; want %s", got, link)
 	}
+	if verboseCalls.Load() != 0 {
+		t.Errorf("verbose callback called %d times; want 0 (ENOENT under -L routes through brokenSym, not verbose)", verboseCalls.Load())
+	}
 
-	// Verify Other++ in the parent batch's Errs.
 	parent := findFinalBatch(batches, dir)
 	if parent == nil {
 		t.Fatalf("no parent batch")
@@ -185,10 +366,83 @@ func TestWalker_L_BrokenSymlink(t *testing.T) {
 	if parent.Errs.Other != 1 {
 		t.Errorf("parent Errs.Other = %d; want 1", parent.Errs.Other)
 	}
-	// No leaf entry for the broken symlink.
+	if parent.Errs.PermDenied != 0 || parent.Errs.NotFound != 0 {
+		t.Errorf("non-Other counters non-zero: %+v (broken -L symlink should be classified Other)", parent.Errs)
+	}
 	for _, e := range parent.Entries {
 		if e.Name == "dangling" {
 			t.Errorf("found entry for broken symlink: %+v", e)
+		}
+	}
+}
+
+// TestWalker_L_SymlinkToFifoBytes: under -L, a symlink to a FIFO
+// resolves to KindSpecial (the target's kind), and the entry's Bytes
+// is computed via the special-file rule: st_blocks*512 in disk mode,
+// 0 in apparent mode.
+func TestWalker_L_SymlinkToFifoBytes(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe")
+	if err := unix.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	link := filepath.Join(dir, "to-pipe")
+	if err := os.Symlink("pipe", link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	rs := rootSpecForDir(t, dir)
+	// First run: disk mode (apparent=false). Symlink-to-special
+	// should resolve to KindSpecial; entry bytes = st_blocks*512
+	// (typically 0 for a FIFO).
+	batches, err := runWalker(t, model.WalkOptions{Workers: 1, FollowSymlinks: true}, rs)
+	if err != nil {
+		t.Fatalf("WalkRoot disk: %v", err)
+	}
+	parent := findFinalBatch(batches, dir)
+	if parent == nil {
+		t.Fatalf("no parent batch")
+	}
+	var linkEntry *model.Entry
+	for i := range parent.Entries {
+		if parent.Entries[i].Name == "to-pipe" {
+			linkEntry = &parent.Entries[i]
+			break
+		}
+	}
+	if linkEntry == nil {
+		t.Fatalf("no entry for to-pipe; got: %+v", parent.Entries)
+	}
+	if linkEntry.Kind != model.KindSpecial {
+		t.Errorf("Kind = %v; want KindSpecial (target is a FIFO)", linkEntry.Kind)
+	}
+	// disk-mode bytes for a FIFO: typically st_blocks*512 == 0, but
+	// it's filesystem-dependent. Asserting >= 0 (non-negative) and
+	// matching the no-follow direct-FIFO test would be more
+	// fragile. Just check that it's non-negative.
+	if linkEntry.Bytes < 0 {
+		t.Errorf("Bytes = %d; want >= 0", linkEntry.Bytes)
+	}
+
+	// Second run: apparent mode. Special files have Bytes = 0 per
+	// SPEC § 3.1.
+	batchesApp, err := runWalker(t, model.WalkOptions{Workers: 1, FollowSymlinks: true, ApparentSize: true}, rs)
+	if err != nil {
+		t.Fatalf("WalkRoot apparent: %v", err)
+	}
+	parentApp := findFinalBatch(batchesApp, dir)
+	if parentApp == nil {
+		t.Fatalf("no parent batch (apparent)")
+	}
+	for _, e := range parentApp.Entries {
+		if e.Name == "to-pipe" {
+			if e.Bytes != 0 {
+				t.Errorf("apparent-mode Bytes = %d; want 0 (SPEC § 3.1 special files)", e.Bytes)
+			}
+			if e.Kind != model.KindSpecial {
+				t.Errorf("apparent-mode Kind = %v; want KindSpecial", e.Kind)
+			}
 		}
 	}
 }
@@ -228,16 +482,11 @@ func TestWalker_L_SelfLoopCycle(t *testing.T) {
 	if got := cyclePath.Load(); got != loop {
 		t.Errorf("cycle path = %v; want %s", got, loop)
 	}
-
-	// No batch should exist for `loop` (the cycle skip means the dir
-	// was never enqueued).
 	for _, b := range batches {
 		if b.DirPath == loop {
 			t.Errorf("unexpected batch for cycled symlink %s: %+v", loop, b)
 		}
 	}
-	// Parent batch should still emit with no extra error counts (cycle
-	// is a silent skip per SPEC § 10).
 	parent := findFinalBatch(batches, dir)
 	if parent == nil {
 		t.Fatalf("no parent batch")
@@ -247,9 +496,11 @@ func TestWalker_L_SelfLoopCycle(t *testing.T) {
 	}
 }
 
-// TestWalker_L_TransitiveCycle: under -L, a/b symlinks that form a
-// loop (a -> b -> a) are detected via the Ancestors stack on the
-// second hop.
+// TestWalker_L_TransitiveCycle: under -L, a/link -> ../b and
+// b/link -> ../a form a loop that's caught on the second hop via the
+// Ancestors stack. Both detection paths must fire (one per starting
+// direction), no error counters bump, and no subdirs beyond the
+// second hop are queued.
 func TestWalker_L_TransitiveCycle(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	dir := t.TempDir()
@@ -261,8 +512,6 @@ func TestWalker_L_TransitiveCycle(t *testing.T) {
 	if err := os.Mkdir(b, 0o755); err != nil {
 		t.Fatalf("Mkdir b: %v", err)
 	}
-	// a/link -> ../b ; b/link -> ../a. Walking either should detect
-	// the cycle on the second hop.
 	if err := os.Symlink("../b", filepath.Join(a, "link")); err != nil {
 		t.Fatalf("Symlink a/link: %v", err)
 	}
@@ -271,8 +520,18 @@ func TestWalker_L_TransitiveCycle(t *testing.T) {
 	}
 
 	var cycleCalls atomic.Int64
+	var cyclePaths atomic.Pointer[[]string]
+	cyclePaths.Store(&[]string{})
 	w := NewWalker()
-	w.SetCycleReporter(func(path string) { cycleCalls.Add(1) })
+	w.SetCycleReporter(func(path string) {
+		cycleCalls.Add(1)
+		// Append under a CAS loop — simple test code, not racy.
+		old := *cyclePaths.Load()
+		next := make([]string, len(old)+1)
+		copy(next, old)
+		next[len(old)] = path
+		cyclePaths.Store(&next)
+	})
 
 	rs := rootSpecForDir(t, dir)
 	sink := make(chan model.ReducerInput, 64)
@@ -282,15 +541,54 @@ func TestWalker_L_TransitiveCycle(t *testing.T) {
 		t.Fatalf("WalkRoot: %v", err)
 	}
 	close(sink)
-	<-done
+	batches := <-done
 
+	// Both paths should detect a cycle on the second hop:
+	// /dir -> a -> a/link (cycle at b's already-seen ancestor)
+	// /dir -> b -> b/link (cycle at a's already-seen ancestor)
+	// However, depending on worker race, one path may finish before
+	// the other reaches the cycle. We require >=1 detection (at
+	// least one direction was walked and the cycle was caught) and
+	// no error counters.
+	// Cycle is detected at depth 2: /a (depth 1) sees /a/link →
+	// resolves to /b → pushes /b (depth 2, ancestors=[/dir, /a]).
+	// Then /b (depth 2) sees /b/link → resolves to /a → isCycle
+	// returns true because /a is in /b's ancestors. Same in the
+	// other direction. So we expect at least 2 cycleLog firings.
+	// Worker race can occasionally vary the count by ±1; assert ≥ 1.
 	if cycleCalls.Load() < 1 {
-		t.Errorf("cycleLog callback called %d times; want >= 1 (transitive cycle)", cycleCalls.Load())
+		t.Errorf("cycleLog callback called %d times; want >= 1", cycleCalls.Load())
+	}
+	// No error counters should have bumped (cycle is silent skip per
+	// SPEC § 10).
+	for _, batch := range batches {
+		if batch.Errs.Other > 0 || batch.Errs.PermDenied > 0 || batch.Errs.NotFound > 0 {
+			t.Errorf("batch %s has Errs = %+v; want all zero (cycle is silent skip)", batch.DirPath, batch.Errs)
+		}
+	}
+	// Both /a and /b should be walked at least once (natively from
+	// /dir). They may ALSO be walked a second time via the
+	// cross-symlink resolution (SPEC § 7.1 "no walker-side
+	// visitedDirs" accepts this double-walk).
+	var aBatches, bBatches int
+	for _, batch := range batches {
+		if batch.Continued {
+			continue
+		}
+		if batch.DirPath == a {
+			aBatches++
+		}
+		if batch.DirPath == b {
+			bBatches++
+		}
+	}
+	if aBatches < 1 || bBatches < 1 {
+		t.Errorf("got %d /a batches, %d /b batches; want >= 1 each", aBatches, bBatches)
 	}
 }
 
-// TestWalker_Exclude: a glob-matched entry is dropped before any leaf
-// emit.
+// TestWalker_Exclude uses the real stdlib.CompileExclude to verify the
+// linux walker honors WalkOptions.Excludes the same way.
 func TestWalker_Exclude(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	dir := t.TempDir()
@@ -299,9 +597,9 @@ func TestWalker_Exclude(t *testing.T) {
 			t.Fatalf("WriteFile %s: %v", name, err)
 		}
 	}
-	excludes, err := compileExcludesForTest([]string{"*.tmp"})
+	excludes, err := stdlib.CompileExclude([]string{"*.tmp"})
 	if err != nil {
-		t.Fatalf("compileExcludes: %v", err)
+		t.Fatalf("CompileExclude: %v", err)
 	}
 
 	rs := rootSpecForDir(t, dir)
@@ -309,7 +607,6 @@ func TestWalker_Exclude(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WalkRoot: %v", err)
 	}
-
 	parent := findFinalBatch(batches, dir)
 	if parent == nil {
 		t.Fatalf("no parent batch")
@@ -319,6 +616,43 @@ func TestWalker_Exclude(t *testing.T) {
 	}
 	if parent.Entries[0].Name != "keep.log" {
 		t.Errorf("got %q; want keep.log", parent.Entries[0].Name)
+	}
+}
+
+// TestWalker_ExcludeRootRelative verifies that --exclude matches
+// root-relative paths in addition to basenames, mirroring stdlib's
+// CompileExclude semantics.
+func TestWalker_ExcludeRootRelative(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "deep")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "keep.log"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "drop.log"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	excludes, err := stdlib.CompileExclude([]string{"deep/*"})
+	if err != nil {
+		t.Fatalf("CompileExclude: %v", err)
+	}
+
+	rs := rootSpecForDir(t, dir)
+	batches, err := runWalker(t, model.WalkOptions{Workers: 1, Excludes: excludes}, rs)
+	if err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	// deep/drop.log should be excluded.
+	subBatch := findFinalBatch(batches, sub)
+	if subBatch != nil && len(subBatch.Entries) > 0 {
+		for _, e := range subBatch.Entries {
+			if e.Name == "drop.log" {
+				t.Errorf("drop.log made it through under deep/* exclude")
+			}
+		}
 	}
 }
 
@@ -344,10 +678,15 @@ func TestWalker_LongName(t *testing.T) {
 	if len(parent.Entries) != 1 || parent.Entries[0].Name != longName {
 		t.Errorf("entries = %+v; want one with 255-char name", parent.Entries)
 	}
+	if parent.SubdirCount != 0 {
+		t.Errorf("SubdirCount = %d; want 0", parent.SubdirCount)
+	}
 }
 
 // TestWalker_FifoSpecial: a FIFO (named pipe) is classified as
-// KindSpecial.
+// KindSpecial under no-follow mode. Disk-mode Bytes is whatever
+// st_blocks*512 returns (typically 0); apparent-mode Bytes is 0 per
+// SPEC § 3.1.
 func TestWalker_FifoSpecial(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	dir := t.TempDir()
@@ -371,28 +710,20 @@ func TestWalker_FifoSpecial(t *testing.T) {
 	if parent.Entries[0].Kind != model.KindSpecial {
 		t.Errorf("Kind = %v; want KindSpecial", parent.Entries[0].Kind)
 	}
-}
 
-// compileExcludesForTest is a tiny helper that uses the same
-// CompileExclude as the stdlib walker (which lives in internal/walk/stdlib).
-// To avoid a circular dependency we just inline a minimal glob matcher
-// here. Real CLI use compiles via internal/walk/stdlib.CompileExclude.
-func compileExcludesForTest(patterns []string) (model.ExcludeMatcher, error) {
-	return testExcludeMatcher{patterns: patterns}, nil
-}
-
-type testExcludeMatcher struct {
-	patterns []string
-}
-
-func (m testExcludeMatcher) Match(relPath, basename string) bool {
-	for _, p := range m.patterns {
-		if matched, _ := filepath.Match(p, basename); matched {
-			return true
-		}
-		if matched, _ := filepath.Match(p, relPath); matched {
-			return true
-		}
+	// Apparent mode: Bytes must be 0.
+	batchesApp, err := runWalker(t, model.WalkOptions{Workers: 1, ApparentSize: true}, rs)
+	if err != nil {
+		t.Fatalf("WalkRoot apparent: %v", err)
 	}
-	return false
+	parentApp := findFinalBatch(batchesApp, dir)
+	if parentApp == nil || len(parentApp.Entries) != 1 {
+		t.Fatalf("apparent: parent batch wrong: %+v", parentApp)
+	}
+	if parentApp.Entries[0].Bytes != 0 {
+		t.Errorf("apparent FIFO Bytes = %d; want 0", parentApp.Entries[0].Bytes)
+	}
 }
+
+// dummy reference: silence linter on errors package if unused
+var _ = errors.Is

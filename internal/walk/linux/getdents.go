@@ -147,6 +147,10 @@ func isDotOrDotDot(name []byte) bool {
 // retries — otherwise a SIGINT followed by another EINTR would loop us
 // back into the blocking syscall instead of returning to the worker's
 // context check (PHASE_4.md codex M2 finding 2).
+//
+// Test seam: workerLoop calls readDirentsFn (defaults to readDirents).
+// Tests inject malformed buffers or specific errors by swapping
+// readDirentsFn for one test, then restoring it (always via t.Cleanup).
 func readDirents(walkCtx context.Context, fd int, buf []byte) (int, error) {
 	for {
 		n, err := unix.Getdents(fd, buf)
@@ -162,3 +166,9 @@ func readDirents(walkCtx context.Context, fd int, buf []byte) (int, error) {
 		return n, err
 	}
 }
+
+// readDirentsFn is the function the walker actually calls. Production
+// uses readDirents; tests can override (see walker_edge_test.go's
+// malformed-dirent injection). The variable is package-private —
+// production code outside this package cannot reach it.
+var readDirentsFn = readDirents

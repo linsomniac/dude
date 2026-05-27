@@ -174,7 +174,7 @@ streamLoop:
 		if walkCtx.Err() != nil {
 			return // cancellation: stop the loop without emitting
 		}
-		n, gerr := readDirents(walkCtx, dirfd, getdentsBuf)
+		n, gerr := readDirentsFn(walkCtx, dirfd, getdentsBuf)
 		if n > 0 {
 			cancelled := false
 			_, perr := parseDirents(getdentsBuf, n, func(d dirent) bool {
@@ -251,7 +251,7 @@ func (w *Walker) processDirent(walkCtx context.Context, opts model.WalkOptions, 
 
 	// Step 3: statx the entry (no-follow by default; under -L the
 	// symlink branch below does a second follow-call).
-	if err := statAt(dirfd, name, false, sxBuf); err != nil {
+	if err := statAtFn(dirfd, name, false, sxBuf); err != nil {
 		w.classifyMetadataErr(filepath.Join(job.Path, name), err, runningErrs)
 		return false
 	}
@@ -278,7 +278,7 @@ func (w *Walker) processDirent(walkCtx context.Context, opts model.WalkOptions, 
 	if opts.FollowSymlinks && kind == model.KindSymlink {
 		// Second statx, this time following the symlink. Reuses the
 		// same sxBuf — the no-follow result is no longer needed.
-		if err := statAt(dirfd, name, true, sxBuf); err != nil {
+		if err := statAtFn(dirfd, name, true, sxBuf); err != nil {
 			childPath := filepath.Join(job.Path, name)
 			switch {
 			case isPermDenied(err):
