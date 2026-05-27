@@ -35,8 +35,9 @@ const (
 	// Shallow is OR'd into a Mode via the higher bits to request the
 	// oracle's --shallow analogue (skip Phase C). Use Mode.IsShallow /
 	// Mode.Base to introspect.
-	modeShallowBit    Mode = 1 << 8
-	modeCountLinksBit Mode = 1 << 9
+	modeShallowBit     Mode = 1 << 8
+	modeCountLinksBit  Mode = 1 << 9
+	modeDereferenceBit Mode = 1 << 10
 )
 
 // Shallow returns this mode with the shallow bit set.
@@ -51,8 +52,16 @@ func (m Mode) CountLinks() Mode { return m | modeCountLinksBit }
 // IsCountLinks reports whether the count-links modifier is set.
 func (m Mode) IsCountLinks() bool { return m&modeCountLinksBit != 0 }
 
+// Dereference returns this mode with the -L (follow-symlinks) bit set.
+func (m Mode) Dereference() Mode { return m | modeDereferenceBit }
+
+// IsDereference reports whether the dereference modifier is set.
+func (m Mode) IsDereference() bool { return m&modeDereferenceBit != 0 }
+
 // Base returns the underlying disk/apparent mode without modifier bits.
-func (m Mode) Base() Mode { return m &^ (modeShallowBit | modeCountLinksBit) }
+func (m Mode) Base() Mode {
+	return m &^ (modeShallowBit | modeCountLinksBit | modeDereferenceBit)
+}
 
 // Spec is the declarative description of an on-disk fixture.
 type Spec struct {

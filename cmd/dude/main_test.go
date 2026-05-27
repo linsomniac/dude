@@ -758,5 +758,101 @@ func TestDereferenceInTreeBrokenSymlink(t *testing.T) {
 	}
 }
 
+// TestDereferenceLeafDedup: two symlinks pointing to the same regular
+// file. Under -L, the leaf-inode dedup map (keyed by target inode)
+// sees both as the same inode → only 1 file counted. Under -L -l,
+// every sighting counts → 2 files.
+func TestDereferenceLeafDedup(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target", filepath.Join(dir, "linkA")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target", filepath.Join(dir, "linkB")); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (int64, int64) {
+		resetFlags()
+		var stdout, stderr bytes.Buffer
+		if code := execute(args, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+			t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+		}
+		var doc struct {
+			Totals struct {
+				Files int64 `json:"files"`
+				Bytes int64 `json:"bytes"`
+			} `json:"totals"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.Totals.Files, doc.Totals.Bytes
+	}
+	// -L without -l: target + linkA + linkB all resolve to the same
+	// inode → leafInodes dedups → Files=1, Bytes=100.
+	lFiles, lBytes := run("--json", "--bytes", "--apparent-size", "-L", dir)
+	if lFiles != 1 {
+		t.Errorf("-L Files=%d; want 1 (3 paths to same target inode dedup'd)", lFiles)
+	}
+	if lBytes != 100 {
+		t.Errorf("-L Bytes=%d; want 100", lBytes)
+	}
+	// -L -l: every sighting counts → 3 files (target + 2 links), 300 bytes.
+	llFiles, llBytes := run("--json", "--bytes", "--apparent-size", "-L", "-l", dir)
+	if llFiles != 3 {
+		t.Errorf("-L -l Files=%d; want 3 (no dedup under -l)", llFiles)
+	}
+	if llBytes != 300 {
+		t.Errorf("-L -l Bytes=%d; want 300", llBytes)
+	}
+}
+
+// TestDereferenceDirAliasDedup: two symlinks pointing to the same
+// directory. Under -L, the reducer's dirInodes map picks one lex-min
+// owner; the loser renders with 0 self-bytes (SPEC § 7.1
+// directory-alias determinism). Files inside the target inode are
+// also deduped by leafInodes.
+func TestDereferenceDirAliasDedup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "target"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "target", "f"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Two symlinks to the same dir: aLink (lex-smaller) and bLink.
+	if err := os.Symlink("target", filepath.Join(dir, "aLink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target", filepath.Join(dir, "bLink")); err != nil {
+		t.Fatal(err)
+	}
+	resetFlags()
+	var stdout, stderr bytes.Buffer
+	if code := execute([]string{"--json", "--bytes", "--apparent-size", "-L", dir}, outputs{stdout: &stdout, stderr: &stderr}); code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	var doc struct {
+		Totals struct {
+			Files int64 `json:"files"`
+			Bytes int64 `json:"bytes"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	// The inner file `f` is reached via three paths (target/f, aLink/f,
+	// bLink/f). leafInodes dedups → counted once. Files=1.
+	if doc.Totals.Files != 1 {
+		t.Errorf("Files=%d; want 1 (single inode reached via 3 aliases)", doc.Totals.Files)
+	}
+	if doc.Totals.Bytes != 100 {
+		t.Errorf("Bytes=%d; want 100 (single inode contributes once)", doc.Totals.Bytes)
+	}
+}
+
 // Compile-time check that the test helpers are unexported but reachable.
 var _ io.Writer = (*failWriter)(nil)

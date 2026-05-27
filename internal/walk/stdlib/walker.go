@@ -29,6 +29,7 @@ type Walker struct {
 	perm      func(path string)            // optional: first-EACCES sentinel hook (SPEC § 6.9)
 	verbose   func(path string, err error) // optional: per-path verbose logger for non-perm errors (SPEC § 10, --verbose)
 	brokenSym func(path string)            // optional: unconditional `cannot access X` for -L broken symlinks (PHASE_2.md § 4.2.3)
+	cycleLog  func(path string)            // optional: --verbose-only `skip X: directory cycle` for -L cycles (PHASE_2.md § 4.2.3)
 }
 
 // NewWalker returns a Walker that uses real OS syscalls.
@@ -67,6 +68,15 @@ func (w *Walker) SetVerboseLogger(verbose func(path string, err error)) {
 // ConsoleWriter.Errf. Safe to leave nil; the Other counter still bumps.
 func (w *Walker) SetBrokenSymlinkReporter(broken func(path string)) {
 	w.brokenSym = broken
+}
+
+// SetCycleReporter installs a --verbose-only callback for `-L` directory
+// cycles (silent skip per SPEC § 6.2 / § 10 — no error counter bump,
+// only a verbose log note). The CLI formats this as
+// `skip <path>: directory cycle` via ConsoleWriter.ReportVerbose so it
+// reads as a policy skip rather than a walk error.
+func (w *Walker) SetCycleReporter(cycle func(path string)) {
+	w.cycleLog = cycle
 }
 
 // WalkRoot drains a single root operand into the sink. The caller owns and
@@ -231,8 +241,8 @@ func (w *Walker) processJob(walkCtx context.Context, opts model.WalkOptions, coo
 				// counter bump per SPEC § 10).
 				if opts.FollowSymlinks {
 					if isCycle(job, dev, ino) {
-						if w.verbose != nil {
-							w.verbose(childPath, errDirectoryCycle)
+						if w.cycleLog != nil {
+							w.cycleLog(childPath)
 						}
 						continue
 					}
@@ -567,12 +577,6 @@ func isPermDenied(err error) bool {
 func isNotFound(err error) bool {
 	return errors.Is(err, syscall.ENOENT) || errors.Is(err, fs.ErrNotExist)
 }
-
-// errDirectoryCycle is the synthetic error passed to the verbose logger
-// when an `-L` symlink resolves to a directory already on the ancestor
-// stack. Not an actual syscall error — just a marker for the user-facing
-// log (SPEC § 6.2 / § 10 silent-skip semantics).
-var errDirectoryCycle = errors.New("directory cycle")
 
 // emitBrokenSymlinkErr emits the unconditional `cannot access X: No
 // such file or directory` message via w.perm's sibling channel (the

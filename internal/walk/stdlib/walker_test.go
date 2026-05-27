@@ -1426,23 +1426,24 @@ func TestWalker_L_CycleSilentSkip(t *testing.T) {
 			"/r/loop": makeFakeDir("r", 4096, 1, 1), // resolves back to /r itself (dev=1 ino=1)
 		},
 	}
-	var verboseCalls []string
+	var cycleCalls []string
+	var errorCalls []string
 	w := newWalkerWithSource(f)
-	w.SetVerboseLogger(func(p string, _ error) { verboseCalls = append(verboseCalls, p) })
+	w.SetCycleReporter(func(p string) { cycleCalls = append(cycleCalls, p) })
+	w.SetVerboseLogger(func(p string, _ error) { errorCalls = append(errorCalls, p) })
 	root := model.RootSpec{Path: parent, Idx: 0, Dev: 1, Ino: 1, Blocks: 8 * 512, Kind: model.KindDir}
 	batches, err := runWalk(t, w, context.Background(), model.WalkOptions{Workers: 1, FollowSymlinks: true}, root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Verbose log fires for the cycle skip.
-	var sawCycleLog bool
-	for _, p := range verboseCalls {
-		if p == "/r/loop" {
-			sawCycleLog = true
-		}
+	// Cycle skip uses the dedicated cycleLog channel — NOT the generic
+	// verbose error logger. This keeps `skip <path>: directory cycle`
+	// visually distinct from `walk error: ...` in --verbose output.
+	if len(cycleCalls) != 1 || cycleCalls[0] != "/r/loop" {
+		t.Errorf("cycleCalls=%v; want [/r/loop]", cycleCalls)
 	}
-	if !sawCycleLog {
-		t.Errorf("verboseCalls=%v; want /r/loop logged (cycle skip)", verboseCalls)
+	if len(errorCalls) != 0 {
+		t.Errorf("errorCalls=%v; cycle skip MUST use SetCycleReporter, NOT SetVerboseLogger", errorCalls)
 	}
 	// NO error counter bump.
 	if batches[0].Errs.Other != 0 || batches[0].Errs.PermDenied != 0 || batches[0].Errs.NotFound != 0 {

@@ -223,7 +223,13 @@ func runDude(args []string, out outputs) error {
 		cw.ReportVerbose("walk error: %s: %v", path, err)
 	})
 	walker.SetBrokenSymlinkReporter(func(path string) {
-		cw.Errf("cannot access %s: No such file or directory\n", path)
+		// cw.Errf appends its own newline; do not include one here.
+		cw.Errf("cannot access %s: No such file or directory", path)
+	})
+	walker.SetCycleReporter(func(path string) {
+		// Silent skip on the wire (no counter bump); --verbose surfaces it
+		// as a skip note, NOT a walk error.
+		cw.ReportVerbose("skip %s: directory cycle", path)
 	})
 	for _, rd := range roots {
 		if ctx.Err() != nil {

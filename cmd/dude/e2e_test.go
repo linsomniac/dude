@@ -219,6 +219,57 @@ func TestE2E_FixturesAgainstOracle(t *testing.T) {
 	}
 }
 
+// TestE2E_DereferenceDuParity: `dude -L --json --bytes <op>` totals
+// must match `du -L -B1 -s <op>` summed. Skipped without GNU du 9.x.
+func TestE2E_DereferenceDuParity(t *testing.T) {
+	if duBinary == "" {
+		t.Skip("GNU du 9.x not available")
+	}
+	dir := t.TempDir()
+	// Symlink-to-file: dude -L should account the target.
+	if err := os.WriteFile(filepath.Join(dir, "target"), make([]byte, 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	operand := filepath.Join(dir, "link")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stdout, stderr, code := runDudeBinary(ctx, t, "--json", "--bytes", "-L", operand)
+	if code != 0 {
+		t.Fatalf("dude exit=%d stderr=%s", code, stderr)
+	}
+	var doc struct {
+		Totals struct {
+			Bytes int64 `json:"bytes"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(duBinary, "-L", "-B1", "-s", operand)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("du -L: %v", err)
+	}
+	var duSum int64
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 1 {
+			continue
+		}
+		n, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		duSum += n
+	}
+	if doc.Totals.Bytes != duSum {
+		t.Errorf("du -L parity: dude=%d du=%d", doc.Totals.Bytes, duSum)
+	}
+}
+
 // TestE2E_CountLinksDuParity: `dude -l --json --bytes <ops>` summed
 // over per-operand totals must equal `du -l -B1 -s <ops>` summed.
 // `du -l` disables cross-operand dedup (each operand reports its full
