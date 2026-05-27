@@ -105,9 +105,13 @@
   `NewBrokenSymlinkInTree`, `NewFifoSpecial`.
 - `Spec.PostBuild` hook runs after on-disk materialization + oracle
   seeding (used by UnreadableSubdir for chmod 0 + MarkUnreadable).
-- `Oracle.Mode` bit-modifiers: `Shallow()`, `CountLinks()`,
-  `Dereference()` (the dereference oracle is bit-only for now —
-  fixture-level `-L` round-trip is via end-to-end subprocess tests).
+- `Oracle.Mode` bit-modifiers: `Shallow()` and `CountLinks()` drive
+  full per-section oracle predictions. `Dereference()` is reserved as
+  a bit (no oracle wiring yet); `-L` round-trip coverage today is via
+  end-to-end CLI tests (`TestDereferenceLeafDedup`,
+  `TestDereferenceDirAliasDedup`, `TestE2E_DereferenceDuParity`)
+  rather than the testfix oracle. Phase 3+ may wire the oracle if
+  warranted.
 
 #### Tests
 
@@ -119,10 +123,11 @@
 - Fuzz tests: `FuzzStripVolatile`, `FuzzJSONRender`,
   `FuzzFormat` — satisfy SPEC § 11.3 "Fuzzing (Phase 2+): formatter
   and JSON renderer".
-- `goleak.VerifyNone(t)` continues to pass across walker + reducer +
-  coordinator + progress tests.
+- `goleak.VerifyNone(t)` continues to pass across walker + coordinator
+  + progress tests (reducer tests don't use goleak — the reducer is
+  single-goroutine and its tests feed the sink synchronously).
 
-### Phase 1 — MVP walker, two-phase reducer, exact-testable output (in progress)
+### Phase 1 — MVP walker, two-phase reducer, exact-testable output (released)
 
 #### Walker
 

@@ -22,11 +22,12 @@ import (
 
 // Mode picks between disk and apparent accounting modes for predictions.
 //
-// AIDEV-NOTE: Phase 2 introduces additional modifiers (Shallow,
-// Dereference, CountLinks, OneFS, Excludes) per PHASE_2.md § 4.11. Each
-// modifier toggles a specific oracle behavior on top of the base Mode.
-// Today only disk/apparent and Shallow are wired; -L / -l / -x / exclude
-// arrive in their respective milestones.
+// AIDEV-NOTE: bit-modifiers Shallow / CountLinks drive full per-section
+// oracle predictions. Dereference is reserved as a bit (the oracle
+// doesn't currently rewrite symlinks → targets); -L round-trip is
+// covered by end-to-end CLI tests instead. OneFS / Excludes aren't bits
+// here — those production behaviors are tested via the walker test seam
+// + CLI integration tests (PHASE_2.md § 4.11).
 type Mode int
 
 const (

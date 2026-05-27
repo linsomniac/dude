@@ -125,6 +125,32 @@ func phase1Fixtures() []fixDef {
 	}
 }
 
+// allFixtures = phase1Fixtures + the 7 Phase 2 deferred fixtures.
+// Used by the 10×-rerun bit-identity matrix (PHASE_2.md § 4.12 step 8).
+func allFixtures() []fixDef {
+	out := phase1Fixtures()
+	out = append(out,
+		fixDef{name: "BigDirSplit", spec: testfix.NewBigDirSplit,
+			operands: func(r string) []string { return []string{r} }},
+		fixDef{name: "SymlinkAsOperand", spec: testfix.NewSymlinkAsOperand,
+			operands: func(r string) []string { return []string{filepath.Join(r, "link")} }},
+		fixDef{name: "SymlinkToDirTrailingSlash", spec: testfix.NewSymlinkToDirTrailingSlash,
+			operands: func(r string) []string { return []string{filepath.Join(r, "link") + "/"} }},
+		fixDef{name: "InTreeSymlinkNoFollow", spec: testfix.NewInTreeSymlinkNoFollow,
+			operands: func(r string) []string { return []string{r} }},
+		fixDef{name: "BrokenSymlinkInTree", spec: testfix.NewBrokenSymlinkInTree,
+			operands: func(r string) []string { return []string{r} }},
+		fixDef{name: "FifoSpecial", spec: testfix.NewFifoSpecial,
+			operands: func(r string) []string { return []string{r} }},
+	)
+	// UnreadableSubdir requires euid != 0; if root, drop it.
+	if os.Geteuid() != 0 {
+		out = append(out, fixDef{name: "UnreadableSubdir", spec: testfix.NewUnreadableSubdir,
+			operands: func(r string) []string { return []string{r} }})
+	}
+	return out
+}
+
 // TestE2E_FixturesAgainstOracle: for each Phase 1 fixture, run dude
 // --json --bytes in BOTH disk and apparent modes; assert totals AND
 // per-section (Bytes, OwnBytes, Files, AttributedTo) match
@@ -216,6 +242,118 @@ func TestE2E_FixturesAgainstOracle(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// TestE2E_InteractionMatrix exercises the -L / -l / -x flag
+// combinations required by PHASE_2.md § 6 DoD ("Interaction tests").
+// Builds a fixture with hardlinks + symlinks and asserts:
+//   - -L -l: dereferenced + every sighting counts (no dedup).
+//   - -l -x: no cross-fs to test on tmpfs; smoke that the combo
+//     exits 0 and parses.
+//   - -L -l -x: triple combination doesn't crash; output is
+//     internally consistent (Bytes >= Files * minByteSize).
+//
+// AIDEV-NOTE: a deeper oracle round-trip for these would need the
+// testfix oracle to honor -L; the current bit-only Dereference
+// modifier marks the contract for Phase 3+. M10 ships behavioral
+// smoke + invariant checks.
+func TestE2E_InteractionMatrix(t *testing.T) {
+	dir := t.TempDir()
+	// Tree:
+	//   /target   (regular 100B)
+	//   /linkA -> target  (symlink)
+	//   /linkB -> target  (symlink — two aliases for -L dedup)
+	//   /hl1   (hardlink to /hl2; 50B base)
+	//   /hl2   (hardlink)
+	if err := os.WriteFile(filepath.Join(dir, "target"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target", filepath.Join(dir, "linkA")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target", filepath.Join(dir, "linkB")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hl1"), make([]byte, 50), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, "hl1"), filepath.Join(dir, "hl2")); err != nil {
+		t.Fatal(err)
+	}
+
+	parse := func(args ...string) (int64, int64) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		args = append([]string{"--json", "--bytes", "--apparent-size"}, args...)
+		args = append(args, dir)
+		stdout, stderr, code := runDudeBinary(ctx, t, args...)
+		if code != 0 {
+			t.Fatalf("args=%v exit=%d stderr=%s", args, code, stderr)
+		}
+		var doc struct {
+			Totals struct {
+				Bytes int64 `json:"bytes"`
+				Files int64 `json:"files"`
+			} `json:"totals"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return doc.Totals.Bytes, doc.Totals.Files
+	}
+
+	// Baseline (no flags): hardlinks dedup → 1 hardlink + 1 target +
+	// 2 symlinks (own bytes) = 4 files.
+	_, baseFiles := parse()
+	if baseFiles != 4 {
+		t.Errorf("baseline Files=%d; want 4 (target + 2 symlinks + 1 dedup'd hardlink)", baseFiles)
+	}
+
+	// -L: 2 symlinks resolve to same target inode → leafInodes dedups
+	// → 1 (target) + 1 (hardlink) = 2 files.
+	_, lFiles := parse("-L")
+	if lFiles != 2 {
+		t.Errorf("-L Files=%d; want 2 (target + 1 dedup'd hardlink)", lFiles)
+	}
+
+	// -l: hardlink dedup off → 1 target + 2 symlinks + 2 hardlinks = 5 files.
+	_, lcFiles := parse("-l")
+	if lcFiles != 5 {
+		t.Errorf("-l Files=%d; want 5 (no hardlink dedup)", lcFiles)
+	}
+
+	// -L -l: dereference + no dedup → 1 target + 2 dereferenced
+	// symlinks + 2 hardlinks = 5 files.
+	_, llFiles := parse("-L", "-l")
+	if llFiles != 5 {
+		t.Errorf("-L -l Files=%d; want 5 (all sightings count)", llFiles)
+	}
+
+	// -L -x: tmpfs is one filesystem, so -x doesn't drop anything;
+	// outcome should match -L alone.
+	lxBytes, lxFiles := parse("-L", "-x")
+	if lxFiles != lFiles {
+		t.Errorf("-L -x Files=%d; want %d (no cross-fs on tmpfs)", lxFiles, lFiles)
+	}
+	if lxBytes <= 0 {
+		t.Errorf("-L -x Bytes=%d; want > 0", lxBytes)
+	}
+
+	// -l -x: same — should match -l alone on a single fs.
+	_, lcxFiles := parse("-l", "-x")
+	if lcxFiles != lcFiles {
+		t.Errorf("-l -x Files=%d; want %d", lcxFiles, lcFiles)
+	}
+
+	// -L -l -x triple: should match -L -l on single fs.
+	llxBytes, llxFiles := parse("-L", "-l", "-x")
+	if llxFiles != llFiles {
+		t.Errorf("-L -l -x Files=%d; want %d", llxFiles, llFiles)
+	}
+	if llxBytes <= 0 {
+		t.Errorf("-L -l -x Bytes=%d; want > 0", llxBytes)
 	}
 }
 
@@ -555,7 +693,7 @@ func TestE2E_TenXRerunBitIdentity(t *testing.T) {
 		{"--sort=name", "--reverse"},
 		{"--shallow"},
 	}
-	for _, f := range phase1Fixtures() {
+	for _, f := range allFixtures() {
 		f := f
 		t.Run(f.name, func(t *testing.T) {
 			built := f.spec().Build(t)

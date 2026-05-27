@@ -196,26 +196,73 @@ func FuzzStripVolatile(f *testing.F) {
 }
 
 // FuzzJSONRender exercises the production JSON renderer against
-// fuzzed inputs (operand strings + reducer-style Totals). Output must
-// be valid JSON, contain schema:1, and round-trip through StripVolatile.
-// Required by SPEC § 11.3 "Fuzzing (Phase 2+): formatter and JSON renderer".
+// fuzzed inputs covering the full schema-v1 surface: operand string,
+// AttributedTo, error totals, child leaves, and leaf-root sections.
+// Required by SPEC § 11.3 / PHASE_2.md § 4.15.
 func FuzzJSONRender(f *testing.F) {
-	f.Add("/r", int64(0), int64(0), int64(0))
-	f.Add("/path with spaces/x", int64(100), int64(1), int64(1))
-	f.Add("\"quoted\"", int64(-1), int64(0), int64(0))
-	f.Add("\x00unicodeé", int64(1<<60), int64(1<<30), int64(50))
-	f.Fuzz(func(t *testing.T, operand string, bytesT, files, dirs int64) {
-		// Build a minimal Result with a single empty-root section.
-		node := &model.DirNode{Path: operand, RootIdx: 0, Bytes: bytesT, Files: files}
+	// Seeds span the key code paths: empty root, multi-child, leaf-
+	// root, attributed-to-another, error totals.
+	f.Add("/r", int64(0), int64(0), int64(0), int64(0), int64(0), int(-1), uint8(0))
+	f.Add("/path with spaces/x", int64(100), int64(1), int64(1), int64(0), int64(0), int(-1), uint8(0))
+	f.Add("\"quoted\"", int64(-1), int64(0), int64(0), int64(0), int64(0), int(-1), uint8(0))
+	f.Add("\x00unicodeé", int64(1<<60), int64(1<<30), int64(50), int64(7), int64(3), int(-1), uint8(2))
+	f.Add("/r", int64(100), int64(5), int64(2), int64(1), int64(0), int(0), uint8(3))    // attributed_to=0
+	f.Add("/leaf", int64(42), int64(1), int64(0), int64(0), int64(0), int(-1), uint8(1)) // leaf root (kind=file)
+	f.Fuzz(func(t *testing.T, operand string, bytesT, files, dirs, permErr, otherErr int64, attributedTo int, kindBits uint8) {
+		// kindBits low byte: 0=dir, 1=file, 2=symlink, 3=special.
+		kind := model.KindDir
+		switch kindBits & 0x3 {
+		case 1:
+			kind = model.KindFile
+		case 2:
+			kind = model.KindSymlink
+		case 3:
+			kind = model.KindSpecial
+		}
+		node := &model.DirNode{
+			Path: operand, RootIdx: 0,
+			Bytes: bytesT, Files: files,
+			OwnBytes: bytesT, OwnFiles: files,
+		}
+		// Add a couple of synthetic children/leaves on most seeds to
+		// reach the section-entries rendering path. The basic "/r"
+		// seed leaves them empty so the empty-section path is also
+		// exercised.
+		if files > 0 && kind == model.KindDir {
+			leaf := &model.LeafResult{
+				Name: "x", FullPath: operand + "/x", Kind: model.KindFile,
+				Bytes: bytesT / 2, Files: 1, Parent: node,
+			}
+			node.Leaves = []*model.LeafResult{leaf}
+		}
+		if kind != model.KindDir {
+			// Leaf-root section path: synthetic root with one leaf.
+			leaf := &model.LeafResult{
+				Name: operand, FullPath: operand, Kind: kind,
+				Bytes: bytesT, Files: 1, Parent: node,
+			}
+			node.Leaves = []*model.LeafResult{leaf}
+		}
+		// Bound attributedTo so JSON's lookup doesn't panic.
+		if attributedTo < -1 {
+			attributedTo = -1
+		}
+		if attributedTo > 0 {
+			attributedTo = -1
+		}
 		ri := &reduce.RootInfo{
 			Operand:      operand,
-			Spec:         model.RootSpec{Path: operand, Idx: 0, Kind: model.KindDir},
+			Spec:         model.RootSpec{Path: operand, Idx: 0, Kind: kind},
 			Node:         node,
-			AttributedTo: -1,
+			AttributedTo: attributedTo,
 		}
 		result := &reduce.Result{
-			Roots:  []*reduce.RootInfo{ri},
-			Totals: reduce.Totals{Bytes: bytesT, Files: files, Dirs: dirs},
+			Roots: []*reduce.RootInfo{ri},
+			Totals: reduce.Totals{
+				Bytes: bytesT, Files: files, Dirs: dirs,
+				PermDenied: permErr, OtherErrors: otherErr,
+			},
+			Interrupted: kindBits&0x4 != 0, // hi-bit toggles interrupted
 		}
 		var buf bytes.Buffer
 		err := JSON(&buf, result, []string{operand},

@@ -106,6 +106,32 @@ func TestStopIsIdempotent(t *testing.T) {
 	p.Stop()
 }
 
+// TestProgressErrorCountersSurfaceInLine: AddErrs flows through to
+// the rendered line. PHASE_2.md § 6 DoD "Progress error counters"
+// requires the trio to surface as accumulated.
+func TestProgressErrorCountersSurfaceInLine(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cw := &fakeCW{}
+	p := New(cw)
+	// Walk an unreadable subdir would yield batch.Errs{PermDenied: 1}.
+	p.AddDir("/r")
+	p.AddErrs(model.ErrCounts{PermDenied: 1})
+	p.AddErrs(model.ErrCounts{NotFound: 2, Other: 3})
+	p.Start()
+	time.Sleep(200 * time.Millisecond)
+	p.Stop()
+	lines, _ := cw.snapshot()
+	if len(lines) == 0 {
+		t.Fatal("no progress lines rendered")
+	}
+	last := lines[len(lines)-1]
+	for _, want := range []string{"1 unreadable", "2 disappeared", "3 other"} {
+		if !strings.Contains(last, want) {
+			t.Errorf("missing %q in progress line:\n%s", want, last)
+		}
+	}
+}
+
 func TestStopWithoutStartIsSafe(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	// Edge case: instantiated but never Started. Stop() must not hang
