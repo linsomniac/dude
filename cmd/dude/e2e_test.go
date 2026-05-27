@@ -837,3 +837,120 @@ func TestE2E_ExitTwoOnCancelledContext(t *testing.T) {
 		t.Errorf("flat footer missing (interrupted) marker:\n%s", out)
 	}
 }
+
+// TestE2E_HistogramOracleRoundTrip: subprocess test cross-checking
+// `dude --histo=all --json` payload against PredictWithHisto. Catches
+// regressions in the CLI → reducer → JSON path that in-process tests
+// would miss.
+func TestE2E_HistogramOracleRoundTrip(t *testing.T) {
+	cases := []struct {
+		name     string
+		spec     func() *testfix.Spec
+		operands func(string) []string
+		mode     testfix.Mode
+		extra    []string
+	}{
+		{
+			name:     "HardlinkAcrossDirs/default",
+			spec:     testfix.NewHardlinkAcrossDirs,
+			operands: func(r string) []string { return []string{r} },
+			mode:     testfix.ModeDisk,
+			extra:    []string{"--apparent-size"},
+		},
+		{
+			name:     "HardlinkAcrossDirs/count-links",
+			spec:     testfix.NewHardlinkAcrossDirs,
+			operands: func(r string) []string { return []string{r} },
+			mode:     testfix.ModeDisk.CountLinks(),
+			extra:    []string{"-l", "--apparent-size"},
+		},
+		{
+			name: "OverlappingDirOperands/shallow",
+			spec: testfix.NewOverlappingDirOperands,
+			operands: func(r string) []string {
+				return []string{r, filepath.Join(r, "sub")}
+			},
+			mode:  testfix.ModeDisk.Shallow(),
+			extra: []string{"--shallow", "--apparent-size"},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			built := tc.spec().Build(t)
+			ops := tc.operands(built.Root)
+			// Map disk vs apparent for the oracle.
+			oracleOpts := testfix.OracleOpts{
+				Mode:     tc.mode,
+				HistoSet: []string{"size", "ext", "tree"},
+			}
+			// If the run is going to use --apparent-size, swap base mode to apparent.
+			for _, e := range tc.extra {
+				if e == "--apparent-size" {
+					oracleOpts.Mode = (oracleOpts.Mode & ^testfix.Mode(0)) // preserve modifiers
+					// Compose apparent + modifiers.
+					base := testfix.ModeApparent
+					if tc.mode.IsCountLinks() {
+						base = base.CountLinks()
+					}
+					if tc.mode.IsShallow() {
+						base = base.Shallow()
+					}
+					if tc.mode.IsDereference() {
+						base = base.Dereference()
+					}
+					oracleOpts.Mode = base
+				}
+			}
+			pred := built.Oracle.PredictWithHisto(ops, oracleOpts)
+
+			// Run dude --histo=all --json against the same fixture.
+			args := append([]string{"--histo=all", "--json"}, tc.extra...)
+			args = append(args, ops...)
+			cmd := exec.Command(dudeBinary, args...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("subprocess: %v\nstderr=%s", err, stderr.String())
+			}
+			var doc struct {
+				Histograms struct {
+					Size struct {
+						Buckets []struct {
+							Name  string `json:"name"`
+							Count int64  `json:"count"`
+							Bytes int64  `json:"bytes"`
+						} `json:"buckets"`
+					} `json:"size"`
+					Tree struct {
+						Depth  []int64          `json:"depth"`
+						Fanout map[string]int64 `json:"fanout"`
+					} `json:"tree"`
+				} `json:"histograms"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+				t.Fatalf("parse JSON: %v", err)
+			}
+
+			// Size: compare counts + bytes per bucket.
+			for i, b := range doc.Histograms.Size.Buckets {
+				if b.Count != pred.Histo.Size.Counts[i] {
+					t.Errorf("size[%d=%s].count: actual=%d predicted=%d",
+						i, b.Name, b.Count, pred.Histo.Size.Counts[i])
+				}
+				if b.Bytes != pred.Histo.Size.Bytes[i] {
+					t.Errorf("size[%d=%s].bytes: actual=%d predicted=%d",
+						i, b.Name, b.Bytes, pred.Histo.Size.Bytes[i])
+				}
+			}
+			// Tree fanout buckets present as ASCII keys.
+			for _, want := range []string{"0", "1-9", "10-99", "100+"} {
+				if _, ok := doc.Histograms.Tree.Fanout[want]; !ok {
+					t.Errorf("missing fanout key %q in JSON", want)
+				}
+			}
+		})
+	}
+}

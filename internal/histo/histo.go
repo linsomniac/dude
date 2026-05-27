@@ -170,6 +170,13 @@ func extKey(basename string) string {
 		return ""
 	}
 	ext = strings.ToLower(ext)
+	// Sanitize: strip ASCII control characters (< 0x20 and DEL=0x7f) so the
+	// histogram key can be safely rendered into a single-line text block
+	// without ANSI / newline injection. A pathological basename like
+	// `x.\x1b[31m` would otherwise inject color codes into stderr/stdout.
+	// JSON output is already safe (encoding/json escapes controls) but the
+	// text renderer prints the key verbatim.
+	ext = stripControl(ext)
 	// Truncate to last 8 RUNES (suffix is more discriminating than prefix).
 	// Rune-based — byte-slicing here would split multibyte UTF-8 sequences
 	// (e.g. `.ébbbbbbb` is 8 runes but 9 bytes; a byte slice would land
@@ -178,6 +185,23 @@ func extKey(basename string) string {
 		ext = string(r[len(r)-8:])
 	}
 	return ext
+}
+
+// stripControl drops ASCII control characters from s. Multi-byte
+// non-printables are NOT touched (locale-specific; keeping them preserves
+// Unicode-aware ext keys per TestExtKeyMultibyteSafe). Only ASCII control
+// bytes are excised — those are the injection vector for terminal escape
+// sequences (ESC=0x1b) and forged-row newlines (0x0a/0x0d).
+func stripControl(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // FanoutBucket is the Phase 3 4-bucket fanout split. SPEC § 9.3's worked

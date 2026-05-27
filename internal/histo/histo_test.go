@@ -92,6 +92,34 @@ func TestExtKey(t *testing.T) {
 	}
 }
 
+// TestExtKeyControlSafe verifies ASCII control characters are stripped
+// from extension keys (terminal-injection guard).
+func TestExtKeyControlSafe(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"x.\x1b[31m", "[31m"},   // ESC stripped; '[' is 0x5b (printable), stays
+		{"x.bad\nrow", "badrow"}, // newline stripped
+		{"x.a\x00b", "ab"},       // NUL stripped
+		{"x.\x7fdel", "del"},     // DEL stripped
+		{"x.normal", "normal"},   // unchanged
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.in, func(t *testing.T) {
+			got := extKey(tc.in)
+			for _, r := range got {
+				if r < 0x20 || r == 0x7f {
+					t.Errorf("extKey(%q) = %q leaked control char %U", tc.in, got, r)
+				}
+			}
+			if got != tc.want {
+				t.Errorf("extKey(%q) = %q; want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestExtKeyMultibyteSafe verifies rune-safe truncation never produces
 // invalid UTF-8 keys for non-ASCII extensions.
 func TestExtKeyMultibyteSafe(t *testing.T) {
