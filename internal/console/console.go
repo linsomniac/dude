@@ -6,7 +6,9 @@ package console
 import (
 	"fmt"
 	"io"
+	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Writer is a per-run console output handle. Each invocation (CLI or test)
@@ -27,14 +29,25 @@ type Writer struct {
 	// torn-overlaps a live progress line.
 	forceProgress  bool   // set by --progress=always; bypasses isTTY check on the err stream
 	progressActive bool   // a progress line is currently displayed
-	progressLine   string // last-set; for restore after error output
+	progressLine   string // last-set (UNTRUNCATED); refit before each restore
+
+	// widthFn returns the current stderr column count, or 0 if unknown.
+	// SetProgress truncates the line to widthFn()-1 runes to avoid
+	// terminal-wrap staircase artifacts (the cursor lands at the end of
+	// the wrapped line, so subsequent `\r\x1b[2K` only clears the last
+	// visual row; wrapped rows above stay in scrollback). Initialized
+	// in New to read the err writer's winsize on each call; tests
+	// override.
+	widthFn func() int
 }
 
 // New builds a Writer. out is for normal output (renderers); err is for
 // the sentinel message + verbose logs. isTTY records whether err is a
 // terminal (Phase 1 doesn't use it; Phase 2 progress UI will).
 func New(out, err io.Writer, isTTY, verbose bool) *Writer {
-	return &Writer{out: out, err: err, isTTY: isTTY, verbose: verbose}
+	w := &Writer{out: out, err: err, isTTY: isTTY, verbose: verbose}
+	w.widthFn = func() int { return termWidth(err) }
+	return w
 }
 
 // Out returns the stdout writer (mu-guarded by callers if they care; the
@@ -111,13 +124,19 @@ func (c *Writer) SetForceProgress(force bool) {
 // SetProgress writes a progress line on err: `\r\x1b[2K<line>`. mu-
 // guarded so Errf/Report* can't tear it. No-op when isTTY=false unless
 // SetForceProgress(true) was called.
+//
+// The rendered line is truncated to fit the current terminal width so
+// it never wraps (a wrapped line would leak old rows into scrollback;
+// see widthFn doc on Writer). The cached progressLine is the original
+// untruncated text, so the restore-after-Errf path also refits to the
+// current width.
 func (c *Writer) SetProgress(line string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.isTTY && !c.forceProgress {
 		return
 	}
-	_, _ = fmt.Fprintf(c.err, "\r\x1b[2K%s", line)
+	_, _ = fmt.Fprintf(c.err, "\r\x1b[2K%s", c.fitToWidthLocked(line))
 	c.progressLine = line
 	c.progressActive = true
 }
@@ -153,6 +172,64 @@ func (c *Writer) restoreProgressLocked() {
 	if !c.isTTY && !c.forceProgress {
 		return
 	}
-	_, _ = fmt.Fprintf(c.err, "\r\x1b[2K%s", c.progressLine)
+	_, _ = fmt.Fprintf(c.err, "\r\x1b[2K%s", c.fitToWidthLocked(c.progressLine))
 	c.progressActive = true
+}
+
+// fitToWidthLocked applies width-aware truncation to line. Caller must
+// hold mu (widthFn itself is read-only after New, but the call sites
+// already hold mu so this is the natural shape).
+func (c *Writer) fitToWidthLocked(line string) string {
+	if c.widthFn == nil {
+		return line
+	}
+	w := c.widthFn()
+	if w <= 0 {
+		return line
+	}
+	return truncateProgress(line, w-1)
+}
+
+// truncateProgress returns line truncated to at most maxRunes display
+// columns (treating each rune as one column — fine for the ASCII +
+// middle-dot the progress format uses).
+//
+// Strategy:
+//   - If line already fits, return it untouched.
+//   - Path-aware: split at the LAST " · ". Treat the tail as the path
+//     and left-truncate it with a leading "…" so the leaf (the dir
+//     currently being scanned) stays visible.
+//   - Fallback: if the prefix-with-marker alone won't fit, right-
+//     truncate the whole line to maxRunes-1 + "…".
+//
+// AIDEV-NOTE: middle-dot (·, U+00B7) is one column but 2 bytes — use
+// utf8.RuneCountInString, never len(). Same for the marker (…, U+2026).
+func truncateProgress(line string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(line) <= maxRunes {
+		return line
+	}
+	const sep = " · "
+	const marker = "…"
+	const sepRunes = 3   // " · " — one space, middle-dot, one space
+	const markerRunes = 1
+	if idx := strings.LastIndex(line, sep); idx >= 0 {
+		prefix := line[:idx]
+		path := line[idx+len(sep):]
+		prefixRunes := utf8.RuneCountInString(prefix)
+		if prefixRunes+sepRunes+markerRunes < maxRunes {
+			avail := maxRunes - prefixRunes - sepRunes - markerRunes
+			pathR := []rune(path)
+			if len(pathR) > avail {
+				return prefix + sep + marker + string(pathR[len(pathR)-avail:])
+			}
+		}
+	}
+	r := []rune(line)
+	if maxRunes <= markerRunes {
+		return marker
+	}
+	return string(r[:maxRunes-markerRunes]) + marker
 }

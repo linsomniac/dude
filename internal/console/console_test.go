@@ -123,3 +123,106 @@ func TestClearProgressDropsRestoreCache(t *testing.T) {
 		t.Errorf("Errf after ClearProgress restored stale line; got %q", got)
 	}
 }
+
+// TestSetProgressFitsTerminalWidth: when the rendered line is wider
+// than the terminal, SetProgress emits a truncated version that fits
+// in width-1 runes so it can't wrap (the bug this fixes is the
+// staircase artifact where \r\x1b[2K only clears the cursor's row,
+// leaving wrapped rows above in scrollback).
+func TestSetProgressFitsTerminalWidth(t *testing.T) {
+	var out, err bytes.Buffer
+	c := New(&out, &err, true, false)
+	c.widthFn = func() int { return 40 }
+	line := "scanning: 150702 dirs · 1432699 files · 519.1 GiB · 346 unreadable · 0 disappeared · 0 other · /home/sean/oldlaptop/usr/src/linux"
+	c.SetProgress(line)
+
+	const prefix = "\r\x1b[2K"
+	s := err.String()
+	if !strings.HasPrefix(s, prefix) {
+		t.Fatalf("missing redraw prefix; got %q", s)
+	}
+	payload := s[len(prefix):]
+	if runeCount(payload) > 39 {
+		t.Errorf("payload exceeds width-1=39 runes: have %d runes (%q)", runeCount(payload), payload)
+	}
+	if !strings.HasPrefix(payload, "scanning: ") {
+		t.Errorf("counts prefix not preserved; got %q", payload)
+	}
+	if !strings.HasSuffix(payload, "…") {
+		t.Errorf("expected trailing ellipsis marker; got %q", payload)
+	}
+}
+
+// TestSetProgressPathAwareTruncation: when the prefix is short enough
+// to leave budget for some path tail, the path is left-truncated with
+// an embedded "…" so the leaf stays visible.
+func TestSetProgressPathAwareTruncation(t *testing.T) {
+	var out, err bytes.Buffer
+	c := New(&out, &err, true, false)
+	c.widthFn = func() int { return 50 }
+	line := "scanning: 10 dirs · 20 files · /some/deep/nested/path/to/leaf.go"
+	c.SetProgress(line)
+
+	payload := strings.TrimPrefix(err.String(), "\r\x1b[2K")
+	if runeCount(payload) > 49 {
+		t.Errorf("payload exceeds width-1=49 runes: have %d runes (%q)", runeCount(payload), payload)
+	}
+	if !strings.HasPrefix(payload, "scanning: 10 dirs · 20 files · …") {
+		t.Errorf("counts prefix + path-marker not preserved; got %q", payload)
+	}
+	if !strings.HasSuffix(payload, "leaf.go") {
+		t.Errorf("expected path leaf 'leaf.go' preserved at end; got %q", payload)
+	}
+}
+
+// TestSetProgressNoTruncationWhenFits: short lines pass through
+// untouched even when widthFn returns a positive value.
+func TestSetProgressNoTruncationWhenFits(t *testing.T) {
+	var out, err bytes.Buffer
+	c := New(&out, &err, true, false)
+	c.widthFn = func() int { return 200 }
+	line := "scanning: 10 dirs · 20 files · 4.0 KiB · /tmp"
+	c.SetProgress(line)
+	got := err.String()
+	want := "\r\x1b[2K" + line
+	if got != want {
+		t.Errorf("short line was modified; got %q want %q", got, want)
+	}
+}
+
+// TestSetProgressUnknownWidthNoTruncation: widthFn returning 0 (e.g.,
+// stderr is not a terminal we can measure) disables truncation.
+func TestSetProgressUnknownWidthNoTruncation(t *testing.T) {
+	var out, err bytes.Buffer
+	c := New(&out, &err, true, false)
+	c.widthFn = func() int { return 0 }
+	line := strings.Repeat("x", 500)
+	c.SetProgress(line)
+	if !strings.Contains(err.String(), line) {
+		t.Errorf("widthFn=0 should disable truncation; got %q", err.String())
+	}
+}
+
+// TestTruncateProgressFallback: when the prefix alone overflows the
+// budget (no room for a path tail), fall back to right-truncating the
+// whole line.
+func TestTruncateProgressFallback(t *testing.T) {
+	in := "AAAAAAAAAAAAAAAAAAAA · path/to/leaf" // 20 As + sep + path
+	got := truncateProgress(in, 10)
+	if runeCount(got) > 10 {
+		t.Errorf("fallback exceeded budget: %d runes (%q)", runeCount(got), got)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Errorf("fallback should append marker; got %q", got)
+	}
+}
+
+// runeCount is a local helper so the test file doesn't need to import
+// unicode/utf8 just for one assertion.
+func runeCount(s string) int {
+	n := 0
+	for range s {
+		n++
+	}
+	return n
+}
