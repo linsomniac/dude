@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !unix
 
 package console
 
@@ -8,13 +8,14 @@ import (
 	"strconv"
 )
 
-// termWidth returns the column count by reading $COLUMNS. Returns 0 if
-// unset or unparseable — SetProgress then skips truncation. Non-Linux
-// builds don't ship the ioctl path; SIGWINCH-driven resize won't update
-// $COLUMNS without shell help, but the progress UI is opt-in best-effort
-// on non-Linux anyway.
+// termWidth on non-unix platforms (windows + anything exotic) reads
+// $COLUMNS as a best-effort fallback. Returns 0 (unknown → no
+// truncation) when unset or unparseable. Windows in particular would
+// need GetConsoleScreenBufferInfo via syscall for accurate sizing;
+// progress on windows is opt-in via --progress=always and the user can
+// export $COLUMNS to opt in.
 func termWidth(w io.Writer) int {
-	_ = w // unused; signature mirrors winsize_linux.go for build parity
+	_ = w
 	if s := os.Getenv("COLUMNS"); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n > 0 {
 			return n

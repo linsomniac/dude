@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -176,10 +177,17 @@ func (c *Writer) restoreProgressLocked() {
 	c.progressActive = true
 }
 
-// fitToWidthLocked applies width-aware truncation to line. Caller must
-// hold mu (widthFn itself is read-only after New, but the call sites
-// already hold mu so this is the natural shape).
+// fitToWidthLocked sanitizes control sequences out of line, then
+// applies width-aware truncation. Caller must hold mu (widthFn itself
+// is read-only after New, but the call sites already hold mu so this
+// is the natural shape).
+//
+// Sanitization is applied unconditionally — even when width is unknown
+// — because the progress line is written directly to a terminal and
+// filesystem paths may contain ESC / NUL / other C0 controls that
+// could be used to inject escape sequences. Replace with '?'.
 func (c *Writer) fitToWidthLocked(line string) string {
+	line = sanitizeProgress(line)
 	if c.widthFn == nil {
 		return line
 	}
@@ -190,9 +198,68 @@ func (c *Writer) fitToWidthLocked(line string) string {
 	return truncateProgress(line, w-1)
 }
 
-// truncateProgress returns line truncated to at most maxRunes display
-// columns (treating each rune as one column — fine for the ASCII +
-// middle-dot the progress format uses).
+// sanitizeProgress replaces control characters and invalid-UTF-8
+// byte runes (U+FFFD via strings.Map) with '?' so a malicious path
+// can't embed escape sequences in the progress line that we write to
+// the terminal. Combining marks / format chars are left intact —
+// they're not a terminal-injection vector and cellWidth treats them
+// as zero-width.
+func sanitizeProgress(line string) string {
+	return strings.Map(func(r rune) rune {
+		if r == utf8.RuneError || unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, line)
+}
+
+// cellWidth estimates the terminal cell width of r. Conservative: when
+// in doubt, assume narrow (1), so an under-estimate may still wrap by
+// a small amount — but the bug we're guarding against (staircase
+// growth) requires consistent under-estimation across many ticks, and
+// the worst case is one extra wrapped row that gets cleared on the
+// next tick anyway. Combining marks / format chars are zero-width;
+// East-Asian-Wide ranges and most emoji are 2.
+//
+// AIDEV-NOTE: this table is approximate. For full accuracy we'd need
+// a runewidth lib (or x/text/width), but the project's design ethos
+// (see render/color.go:75) avoids adding dependencies just to handle
+// terminal niceties.
+func cellWidth(r rune) int {
+	if r < 0x20 || r == 0x7F {
+		return 0 // C0+DEL: sanitizer strips these before truncation
+	}
+	if unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) {
+		return 0
+	}
+	switch {
+	case 0x1100 <= r && r <= 0x115F, // Hangul Jamo
+		0x2E80 <= r && r <= 0xA4CF,   // CJK Radicals + Unified + Yi
+		0xAC00 <= r && r <= 0xD7A3,   // Hangul Syllables
+		0xF900 <= r && r <= 0xFAFF,   // CJK Compat
+		0xFE30 <= r && r <= 0xFE4F,   // CJK Compat Forms
+		0xFF00 <= r && r <= 0xFF60,   // Fullwidth ASCII
+		0xFFE0 <= r && r <= 0xFFE6,   // Fullwidth signs
+		0x1F000 <= r && r <= 0x1FFFD, // Emoji blocks (BMP supplementary)
+		0x20000 <= r && r <= 0x3FFFD: // CJK Ext B/C/D + Plane 3
+		return 2
+	}
+	return 1
+}
+
+// stringCellWidth sums cellWidth across all runes in s.
+func stringCellWidth(s string) int {
+	n := 0
+	for _, r := range s {
+		n += cellWidth(r)
+	}
+	return n
+}
+
+// truncateProgress returns line truncated to at most maxCells terminal
+// cells (treating runes per cellWidth — handles wide CJK / emoji /
+// combining marks, where rune count alone would mispredict the cell
+// count and let the line re-wrap).
 //
 // Strategy:
 //   - If line already fits, return it untouched.
@@ -200,36 +267,59 @@ func (c *Writer) fitToWidthLocked(line string) string {
 //     and left-truncate it with a leading "…" so the leaf (the dir
 //     currently being scanned) stays visible.
 //   - Fallback: if the prefix-with-marker alone won't fit, right-
-//     truncate the whole line to maxRunes-1 + "…".
+//     truncate the whole line to maxCells-1 cells + "…".
 //
-// AIDEV-NOTE: middle-dot (·, U+00B7) is one column but 2 bytes — use
-// utf8.RuneCountInString, never len(). Same for the marker (…, U+2026).
-func truncateProgress(line string, maxRunes int) string {
-	if maxRunes <= 0 {
+// AIDEV-NOTE: cell width != rune count, and rune count != byte length.
+// Middle-dot (·, U+00B7) is 1 cell / 1 rune / 2 bytes. CJK / emoji
+// runes are typically 2 cells. Always reason in cells here.
+func truncateProgress(line string, maxCells int) string {
+	if maxCells <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(line) <= maxRunes {
+	if stringCellWidth(line) <= maxCells {
 		return line
 	}
 	const sep = " · "
 	const marker = "…"
-	const sepRunes = 3   // " · " — one space, middle-dot, one space
-	const markerRunes = 1
+	const sepCells = 3 // " · " = space + middle-dot + space
+	const markerCells = 1
 	if idx := strings.LastIndex(line, sep); idx >= 0 {
 		prefix := line[:idx]
 		path := line[idx+len(sep):]
-		prefixRunes := utf8.RuneCountInString(prefix)
-		if prefixRunes+sepRunes+markerRunes < maxRunes {
-			avail := maxRunes - prefixRunes - sepRunes - markerRunes
+		prefixCells := stringCellWidth(prefix)
+		if prefixCells+sepCells+markerCells < maxCells {
+			avail := maxCells - prefixCells - sepCells - markerCells
+			// Walk path runes from the END accumulating cells until we
+			// hit the available budget; keep the suffix from that point.
 			pathR := []rune(path)
-			if len(pathR) > avail {
-				return prefix + sep + marker + string(pathR[len(pathR)-avail:])
+			accum := 0
+			startIdx := len(pathR)
+			for i := len(pathR) - 1; i >= 0; i-- {
+				w := cellWidth(pathR[i])
+				if accum+w > avail {
+					break
+				}
+				accum += w
+				startIdx = i
 			}
+			return prefix + sep + marker + string(pathR[startIdx:])
 		}
 	}
-	r := []rune(line)
-	if maxRunes <= markerRunes {
+	if maxCells <= markerCells {
 		return marker
 	}
-	return string(r[:maxRunes-markerRunes]) + marker
+	// Fallback: right-truncate. Walk line from start accumulating cells
+	// until we'd exceed maxCells-markerCells, then append the marker.
+	runes := []rune(line)
+	accum := 0
+	cutIdx := len(runes)
+	for i, r := range runes {
+		w := cellWidth(r)
+		if accum+w > maxCells-markerCells {
+			cutIdx = i
+			break
+		}
+		accum += w
+	}
+	return string(runes[:cutIdx]) + marker
 }
